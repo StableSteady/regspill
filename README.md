@@ -46,6 +46,7 @@ g++ -O3 -g app.cpp -o app                              # or keep debug info in a
 ./regspill.py app --check --write-baseline base.json   # record today's violations...
 ./regspill.py app --check --baseline base.json         # ...then fail only on new ones
 ./regspill.py app_old app_new --diff                   # what changed between two builds
+./regspill.py app --list --perf perf.data              # functions, hottest first
 ./regspill.py --help                                   # all options
 claude mcp add regspill -- python3 $PWD/regspill_mcp.py   # let an agent query it (docs/LLM.md)
 ```
@@ -55,6 +56,19 @@ source lines and `// regspill:` rules are found.
 
 Profiles: `perf record -e cycles:pp -g ./app` then `--perf perf.data`, or
 `valgrind --tool=callgrind --dump-instr=yes --demangle=no ./app` then `--callgrind callgrind.out.N`.
+
+## Skill for Claude
+
+`skills/regspill/` is a skill that teaches Claude the analysis workflow: getting the right binary,
+CPU and profile, the analysis loop (orient, find issues, verify in the asm, explain in source terms,
+change and measure with `--diff`, lock in with rules), how to judge results, and what to report.
+It uses the MCP tools when they are available and the CLI otherwise.
+
+```
+ln -s "$PWD/skills/regspill" ~/.claude/skills/regspill     # Claude Code, all projects
+# or: mkdir -p .claude/skills && ln -s "$PWD/skills/regspill" .claude/skills/regspill   (one project)
+./tools/package_skill.sh                                   # dist/regspill.skill, tool bundled inside
+```
 
 ## Examples
 

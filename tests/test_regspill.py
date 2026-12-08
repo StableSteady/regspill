@@ -199,3 +199,24 @@ def test_mcp_server(builds):
     finally:
         p.stdin.close()
         p.wait(timeout=30)
+
+
+def test_list(builds):
+    out = run(builds['O2'], '--list').stdout
+    assert 'reload_loop(int, int)' in out and '0x' in out
+
+
+def test_skill_matches_cli():
+    """Every --flag the skill tells Claude to use must exist, so the skill cannot drift from the tool."""
+    import re
+    skill = open(os.path.join(ROOT, 'skills', 'regspill', 'SKILL.md'), encoding='utf-8').read()
+    ref = open(os.path.join(ROOT, 'skills', 'regspill', 'reference', 'issue-kinds.md'), encoding='utf-8').read()
+    m = re.match(r'---\nname: regspill\ndescription: (.+)\n---\n', skill)
+    assert m and len(m.group(1)) < 1024
+    help_text = subprocess.run([sys.executable, TOOL, '--help'], capture_output=True, text=True).stdout
+    tool_flags = set(re.findall(r'--[a-z][a-z-]+', help_text))
+    external = {'--break-system-packages', '--tool', '--dump-instr', '--demangle', '--check'}
+    used = set(re.findall(r'(?<![\w-])--[a-z][a-z-]+', skill + ref)) - external
+    missing = {f for f in used if f not in tool_flags}
+    assert not missing, f'skill mentions flags the CLI lacks: {missing}'
+    assert '--check' in tool_flags

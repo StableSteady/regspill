@@ -4280,6 +4280,8 @@ def build_parser():
     g.add_argument('--source-dir', metavar='DIR', action='append',
                    help='extra directory to find source files in by name; repeatable')
     g = ap.add_argument_group('output (default: text on stdout)')
+    g.add_argument('--list', action='store_true',
+                   help='just list functions (name, address, size, profile share), hottest first with a profile')
     g.add_argument('--html', metavar='OUT.html', help='interactive page')
     g.add_argument('--open', action='store_true', help='open the --html page in a browser')
     g.add_argument('--md', '--llm', dest='md', metavar='OUT.md', help='Markdown report for LLMs ("-" = stdout)')
@@ -4349,11 +4351,25 @@ def main():
             return 2
         if B.debug_file:
             print(f'{os.path.basename(path)}: using debug info from {B.debug_file}', file=sys.stderr)
+        if args.list:
+            rows = [(f, B.heat_of(f[3]) if B.heat else 0) for f in B.functions(args.all)
+                    if not args.func or any(x in f[0] for x in args.func)]
+            if B.heat:
+                rows.sort(key=lambda t: -t[1])
+            if len(args.binary) > 1:
+                print(f'# {path}')
+            for f, h in rows:
+                pct = f'{100.0 * h / B.heat.total_bin:6.2f}%  ' if B.heat and B.heat.total_bin else ''
+                print(f'{pct}0x{f[3][0][0]:<8x} {sum(hi - lo for lo, hi in f[3]):>6}  {f[0]}')
+            B.close()
+            continue
         funcs = B.analyze(args)
         if args.html:
             for F in funcs:
                 F['md'] = function_md_for_copy(F, B, args)
         binaries.append((B, funcs))
+    if args.list:
+        return 0
     try:
         if not any(funcs for _, funcs in binaries):
             print('No matching functions with code found.' +

@@ -6,3 +6,4 @@ __pycache__/
 *.data.old
 callgrind.out.*
 .pytest_cache/
+/dist/
