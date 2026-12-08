@@ -43,6 +43,8 @@ g++ -O3 -g app.cpp -o app                              # or keep debug info in a
 ./regspill.py app --perf perf.data --md report.md      # ranked findings for an LLM / a human
 ./regspill.py app --json report.json                   # everything, machine readable
 ./regspill.py app --check --rules examples/rules.txt   # CI gate (exit 1 on violations)
+./regspill.py app --check --write-baseline base.json   # record today's violations...
+./regspill.py app --check --baseline base.json         # ...then fail only on new ones
 ./regspill.py app_old app_new --diff                   # what changed between two builds
 ./regspill.py --help                                   # all options
 claude mcp add regspill -- python3 $PWD/regspill_mcp.py   # let an agent query it (docs/LLM.md)

@@ -1288,6 +1288,15 @@ _MISSING = object()
 # ==========================================================================
 # Stack addresses: every stack memory operand as an offset from the CFA
 # ==========================================================================
+ASP_BASE = 1 << 40        # symbolic anchor: the stack pointer right after `and rsp, -N` (stack realignment)
+ASP_HALF = 1 << 39
+
+
+def is_local_slot(c):
+    """A stack offset inside this function's frame: below the CFA, or in a realigned area."""
+    return c is not None and (c < 0 or c >= ASP_HALF)
+
+
 SP_NAME = {'EM_X86_64': 'rsp', 'EM_386': 'esp', 'EM_AARCH64': 'sp', 'EM_ARM': 'sp', 'EM_RISCV': 'x2'}
 ENTRY_SP = {'EM_X86_64': -8, 'EM_386': -4, 'EM_AARCH64': 0, 'EM_ARM': 0, 'EM_RISCV': 0}
 
@@ -1356,6 +1365,9 @@ class StackModel:
                         handled.add(self.sp)
                 elif mn in ('call', 'ret'):
                     handled.add(self.sp)
+                elif mn == 'and' and dst == self.sp and len(parts) == 2 and _NUM.fullmatch(parts[1]):
+                    out[self.sp] = ASP_BASE           # realigned: track rsp from the aligned point on
+                    handled.add(self.sp)
             else:
                 if mn in ('add', 'sub') and len(parts) == 3 and parts[2].startswith('#') and \
                         _NUM.fullmatch(parts[2][1:]) and fam.get(parts[1]) is not None:
@@ -1363,6 +1375,9 @@ class StackModel:
                     if c is not None and dst:
                         out[dst] = c + (1 if mn == 'add' else -1) * int(parts[2][1:], 0)
                         handled.add(dst)
+                elif mn == 'and' and len(parts) == 3 and dst and fam.get(parts[1]) == self.sp:
+                    out[dst] = ASP_BASE
+                    handled.add(dst)
                 elif mn == 'mov' and len(parts) == 2 and dst and fam.get(parts[1]) is not None:
                     c = base_c(parts[1], o.address, facts)
                     if c is not None:
@@ -1397,7 +1412,9 @@ class StackModel:
         # the instruction where the frame is fully allocated: labels are written as the body sees them
         sps = [(self.sp_cfa(k), k) for k in range(len(objs))]
         sps = [t for t in sps if t[0] is not None]
-        self.body_k = min(sps)[1] if sps else 0
+        aligned = [t for t in sps if t[0] >= ASP_HALF]
+        self.realigned = bool(aligned)
+        self.body_k = min(aligned)[1] if aligned else (min(sps)[1] if sps else 0)
 
     def reg_cfa(self, regno, pc, k):
         """CFA offset of DWARF register `regno` at instruction k, or None."""
@@ -1415,6 +1432,11 @@ class StackModel:
         function body (frame fully allocated), else at instruction k."""
         if k is None:
             k = self.body_k
+        if cfa_off >= ASP_HALF:                        # realigned area: relative to the aligned stack pointer
+            s = self.sp_cfa(k)
+            if s is not None and s >= ASP_HALF:
+                return fmt_mem(self.machine, self.sp, cfa_off - s)
+            return f'[aligned sp{cfa_off - ASP_BASE:+d}]'
         c = self.cfi(self.objs[k].address)
         if c:
             return fmt_mem(self.machine, c[0], cfa_off + c[1])
@@ -1467,7 +1489,18 @@ ARM_INT_DIV = {'sdiv', 'udiv'}
 ARM_FP_DIV = re.compile(r'^f(div|sqrt)$')
 
 
-def find_hazards(machine, objs, cfg, memops, call_names, sm, pretty=None):
+JCC_CPUS = {'skylake', 'skylake-avx512', 'cascadelake', 'cooperlake', 'kabylake', 'coffeelake', 'whiskeylake',
+            'cometlake', 'amberlake'}
+
+
+def jcc_mode(cpu):
+    """'on' if the target CPU is Skylake-derived, 'off' if it is known not to be, else 'unknown'."""
+    if not cpu:
+        return 'unknown'
+    return 'on' if cpu.lower() in JCC_CPUS else 'off'
+
+
+def find_hazards(machine, objs, cfg, memops, call_names, sm, pretty=None, jcc='unknown'):
     """Per-instruction latency hazards. -> list of dicts {k, kind, sev, msg}."""
     out = []
     pretty = pretty or {}
@@ -1542,16 +1575,20 @@ def find_hazards(machine, objs, cfg, memops, call_names, sm, pretty=None):
             if ck and csev:
                 add('heavy-call', csev, f'call {pretty.get(k, call_names[k])}: {cmsg}')
         # Intel JCC erratum (Skylake-derived cores): a jump that crosses or ends on a 32-byte boundary
-        if x86 and kind in ('jump', 'cjump', 'ijump', 'call', 'icall', 'ret'):
+        if x86 and jcc != 'off' and kind in ('jump', 'cjump', 'ijump', 'call', 'icall', 'ret'):
             start = o.address
             if kind == 'cjump' and k and objs[k - 1].address + objs[k - 1].size == o.address and \
                     objs[k - 1].mnemonic.split()[0] in ('cmp', 'test', 'add', 'sub', 'and', 'inc', 'dec'):
                 start = objs[k - 1].address
             end = o.address + o.size
             if start // 32 != (end - 1) // 32 or end % 32 == 0:
-                add('jcc-erratum', 'low', 'branch crosses or ends on a 32-byte boundary: on Skylake-derived Intel '
-                    'cores with the JCC-erratum microcode it is served from the slower legacy decoders '
-                    '(GCC/binutils: -Wa,-mbranches-within-32B-boundaries)')
+                if jcc == 'on':
+                    add('jcc-erratum', 'low', 'branch crosses or ends on a 32-byte boundary: on this Skylake-derived '
+                        'target the JCC-erratum microcode serves it from the slower legacy decoders '
+                        '(GCC/binutils: -Wa,-mbranches-within-32B-boundaries)')
+                else:
+                    add('jcc-erratum', 'info', 'branch crosses or ends on a 32-byte boundary; this only costs on '
+                        'Skylake-derived Intel cores (pass --mcpu to say which CPU you target)')
     return out
 
 
@@ -1705,13 +1742,32 @@ def track_copies(machine, regnames, fam, cfg, objs, insns, events, out_vars):
             gen[k].add((e['v'], reg))
             shown[(k, reg)] = (ops[0] if (not x86 or e['k'] == 'load') else ops[1]).strip()
 
+    # register-to-register moves carry a copy along (mov rdi, rax after a reload into rax)
+    moves = {}
+    for k, o in enumerate(objs):
+        mn = o.mnemonic
+        if (x86 and mn in ('mov', 'movq', 'movd', 'movaps', 'movapd', 'movdqa', 'vmovaps', 'vmovapd', 'vmovdqa',
+                           'movsd', 'movss')) or (not x86 and mn in ('mov', 'fmov')):
+            ops = [x.strip() for x in o.op_str.split(', ')]
+            if len(ops) == 2:
+                d, s_ = _plain_reg(ops[0], fam), _plain_reg(ops[1], fam)
+                if d and s_ and d != s_ and not (x86 and mn in ('movsd', 'movss') and '[' in o.op_str):
+                    moves[k] = (d, s_, ops[0])
+
     def transfer(k, facts):
         w = cfg.writes[k]
         out = {f: 1 for f in facts if f[0] not in killv[k] and (w is not None and f[1] not in w)}
+        mv = moves.get(k)
+        if mv:
+            for (v, r) in facts:
+                if r == mv[1] and v not in killv[k]:
+                    out[(v, mv[0])] = 1
         for g in gen[k]:
             out[g] = 1
         return out
     IN = must_dataflow(cfg, {}, transfer)
+    for k, (d, _src, txt) in moves.items():
+        shown.setdefault((k, d), txt)
 
     gens_by_var = defaultdict(list)
     for e in events:
@@ -1734,7 +1790,15 @@ def track_copies(machine, regnames, fam, cfg, objs, insns, events, out_vars):
                 continue
             srcs = [e for e in gens_by_var[vi] if e['_i'] < k and any((vi, r) in gen[e['_i']] for r in regs)]
             src = max(srcs, key=lambda e: e['_i']) if srcs else None
-            names = [shown.get((src['_i'], r), r) if src else r for r in regs]
+            if src is None:
+                srcs_any = [e for e in gens_by_var[vi] if e['_i'] < k]
+                src = max(srcs_any, key=lambda e: e['_i']) if srcs_any else None
+
+            def name_for(r):
+                defs = [m for m, mv in moves.items() if m < k and mv[0] == r] + \
+                       [e['_i'] for e in gens_by_var[vi] if e['_i'] < k and (vi, r) in gen[e['_i']]]
+                return shown.get((max(defs), r), r) if defs else r
+            names = [name_for(r) for r in regs]
             cur = {'r0': ri, 'r1': ri, 'regs': names, '_regs': regs, '_k': k, '_k0': k,
                    'hl': sorted({a for r in regs for a in reg_aliases(machine, r)}),
                    'from': f'{objs[src["_i"]].address:x}' if src else None,
@@ -1826,7 +1890,10 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
                     b = sm.reg_cfa(fb[1], objs[k].address, k)
                     c = b + fb[2] + t[1] if b is not None else None
             elif t[0] == 'mem':
-                b = sm.reg_cfa(t[1], objs[k].address, k)
+                kk = k
+                if regnames.get(t[1]) == sm.sp and k < sm.body_k:
+                    kk = sm.body_k        # an sp-relative home only means something once the frame is set up
+                b = sm.reg_cfa(t[1], objs[kk].address, kk)
                 c = b + t[2] if b is not None else None
             if c is not None:
                 out.append([c, size or 1])
@@ -1886,7 +1953,7 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
                    'sl': slots, 'cr': cr, '_e': ei, '_blk': blk, '_k': k, '_k0': k, '_loc': loc}
             segs.append(cur)
             for c, sz in cr:
-                if c < 0:
+                if is_local_slot(c):
                     var_ranges.append((vi, c, sz))
 
         for si, s in enumerate(segs):
@@ -1942,7 +2009,7 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
         if o.mnemonic.startswith(('push', 'pop', 'call', 'ret', 'leave', 'enter')):
             continue
         for mo in memops[k]:
-            if mo.cfa is None or mo.cfa >= 0 or not mo.width or mo.cfa in canary_slots:
+            if not is_local_slot(mo.cfa) or not mo.width or mo.cfa in canary_slots:
                 continue
             if owned(mo.cfa, mo.width):
                 continue
@@ -2001,13 +2068,25 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
         return None
 
     pretty = {k: rows[insns[k][0]].get('cn', nm) for k, nm in call_names.items()}
-    hazards = find_hazards(machine, objs, cfg, memops, call_names, sm, pretty)
+    hazards = find_hazards(machine, objs, cfg, memops, call_names, sm, pretty, jcc_mode(ctx.target_cpu))
     hazards += store_forwarding(objs, cfg, memops, owner_of)
 
     # ---- frame
     sp_offs = [sm.sp_cfa(k) for k in range(n)]
-    known = [x for x in sp_offs if x is not None]
+    known = [x for x in sp_offs if x is not None and x < ASP_HALF]
+    known_al = [x for x in sp_offs if x is not None and x >= ASP_HALF]
     frame_bytes = -min(known) if known else None
+    realign = None
+    for o in objs:
+        if o.mnemonic == 'and' and o.op_str.startswith(SP_NAME.get(machine, 'rsp') + ', '):
+            try:
+                realign = -int(o.op_str.split(', ')[1], 0) if int(o.op_str.split(', ')[1], 0) < 0 else \
+                    (1 << 64) - int(o.op_str.split(', ')[1], 0)
+            except ValueError:
+                pass
+    if known_al:
+        # pushes above the realignment point + up to (alignment-1) padding + the aligned area
+        frame_bytes = (frame_bytes or 0) + (ASP_BASE - min(known_al)) + ((realign or 16) - 1)
     has_calls = any(cfg.kind[k] in ('call', 'icall') for k in range(n))
     layout = []
     if x86 and machine == 'EM_X86_64':
@@ -2020,13 +2099,21 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
     for off, reg in saved.items():
         layout.append({'what': f'saved {reg}', 'off': off, 'size': 8})
     for v in out_vars:
-        rs = {(c, sz) for s in v['segs'] for c, sz in s.get('cr', []) if c < 0}
+        rs = {(c, sz) for s in v['segs'] for c, sz in s.get('cr', []) if is_local_slot(c)}
         for c, sz in sorted(rs):
-            layout.append({'what': ('compiler temporary ' if v.get('tmp') else '') + v['n'], 'off': c,
-                           'size': sz, 'var': True})
+            ent = {'what': ('compiler temporary ' if v.get('tmp') else '') + v['n'], 'off': c, 'size': sz, 'var': True}
+            if c >= ASP_HALF:
+                ent.update(off=c - ASP_BASE, base='aligned sp')
+            layout.append(ent)
     for c in sorted(canary_slots):
-        layout.append({'what': 'stack-protector canary', 'off': c, 'size': 8})
-    layout.sort(key=lambda e: -e['off'])
+        ent = {'what': 'stack-protector canary', 'off': c, 'size': 8}
+        if c >= ASP_HALF:
+            ent.update(off=c - ASP_BASE, base='aligned sp')
+        layout.append(ent)
+    for e in layout:
+        if e.get('base'):
+            e['what'] += ' (realigned area: offset from the aligned stack pointer)'
+    layout.sort(key=lambda e: (e.get('base') is not None, -e['off']))
     red_zone = False
     if not has_calls:
         for k in range(n):
@@ -2035,7 +2122,7 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
             if any(mo.cfa is not None and mo.cfa < sp_offs[k] for mo in memops[k]):
                 red_zone = True
                 break
-    frame = {'bytes': frame_bytes, 'pages': (frame_bytes + 4095) // 4096 if frame_bytes else 0,
+    frame = {'realign': realign, 'bytes': frame_bytes, 'pages': (frame_bytes + 4095) // 4096 if frame_bytes else 0,
              'lines': (frame_bytes + 63) // 64 + (1 if frame_bytes and frame_bytes % 64 else 0) if frame_bytes else 0,
              'pushes': sum(1 for e in layout if e['what'].startswith('saved ')),
              'leaf': not has_calls, 'red_zone': red_zone, 'layout': layout,
@@ -2376,7 +2463,18 @@ def heat_from_perf_data(path, binary, syms, perf_exe, name=None):
                        capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(f'--perf: perf script failed: {r.stderr.strip()[:400]}')
-    return heat_from_perf_script(r.stdout, binary, syms, f'perf ({os.path.basename(path)})', name)
+    h = heat_from_perf_script(r.stdout, binary, syms, f'perf ({os.path.basename(path)})', name)
+    try:
+        ev = subprocess.run([exe, 'evlist', '-i', path], capture_output=True, text=True, timeout=30).stdout.split()
+    except Exception:
+        ev = []
+    if ev:
+        h.source += ', event ' + ','.join(ev)
+        if not any(re.search(r':\w*[pP]', e) for e in ev):
+            h.notes.append(f'profile event {",".join(ev)} is not precise: samples can land a few instructions after '
+                           f'the one that was slow. For instruction-level heat record with -e cycles:pp (Intel) or '
+                           f'-e cycles:p (AMD), where the hardware supports it')
+    return h
 
 
 _CG_NAME = re.compile(r'^\((\d+)\)(?:\s+(.*))?$')
@@ -2680,6 +2778,11 @@ class Binary:
                 self.mca = MCA(exe, getattr(args, 'mcpu', None))
             else:
                 self.notes.append('llvm-mca not found: no cycle estimates for loops (install LLVM or pass --mca-bin)')
+        cpu = getattr(args, 'mcpu', None)
+        if (not cpu or cpu == 'native') and self.mca:
+            m = re.match(r'native \((\S+)\)', self.mca.cpu_name)
+            cpu = m.group(1) if m else None
+        self.target_cpu = None if cpu == 'native' else cpu
         self.heat = None
         if getattr(args, 'perf', None):
             self.heat = heat_from_perf_data(args.perf, path, self.syms, getattr(args, 'perf_bin', None),
@@ -3339,6 +3442,37 @@ def load_rule_file(path):
 
 COLD_CALL_RE = re.compile(r'^(__stack_chk_fail|abort|__assert_fail|std::__throw_\w+|__cxa_throw|_Unwind_Resume|'
                           r'__cxa_allocate_exception|std::terminate)')
+
+
+def violation_key(c):
+    return (c['function'], c['rule'], c.get('src') or '', c.get('var') or '')
+
+
+def apply_baseline(checks, path):
+    """Mark each violation new or known from a baseline written by --write-baseline. -> (new, fixed)."""
+    with open(path, encoding='utf-8') as fh:
+        base = json.load(fh)
+    left = defaultdict(int)
+    for c in base.get('violations', []):
+        left[violation_key(c)] += 1
+    new = []
+    for c in checks:
+        k = violation_key(c)
+        if left[k] > 0:
+            left[k] -= 1
+            c['new'] = False
+        else:
+            c['new'] = True
+            new.append(c)
+    fixed = [{'function': k[0], 'rule': k[1], 'src': k[2], 'var': k[3], 'count': n} for k, n in left.items() if n > 0]
+    return new, fixed
+
+
+def write_baseline(checks, path):
+    with open(path, 'w', encoding='utf-8') as fh:
+        json.dump({'schema': 'regspill-baseline/1',
+                   'violations': [{k: c.get(k) for k in ('function', 'rule', 'src', 'var', 'msg')} for c in checks]},
+                  fh, indent=1)
 
 
 def run_checks(binaries, rule_file):
@@ -4175,6 +4309,8 @@ def build_parser():
     g.add_argument('--check', action='store_true', help='enforce // regspill: rules from the source; exit 1 on failure')
     g.add_argument('--rules', metavar='FILE', help='rules file (pattern: rules); implies --check')
     g.add_argument('--rules-help', action='store_true', help='list the rules')
+    g.add_argument('--baseline', metavar='FILE', help='known violations (from --write-baseline): only new ones fail')
+    g.add_argument('--write-baseline', metavar='FILE', help='record the current violations as the baseline')
     g.add_argument('--diff', action='store_true', help='compare two binaries (old new)')
     return ap
 
@@ -4225,8 +4361,14 @@ def main():
             return 2
         diff = diff_builds(binaries[0][0], binaries[0][1], binaries[1][0], binaries[1][1]) if args.diff else None
         checks = None
-        if args.check or args.rules:
+        new_checks, fixed = None, []
+        if args.check or args.rules or args.baseline or args.write_baseline:
             checks = run_checks(binaries, load_rule_file(args.rules) if args.rules else [])
+            if args.write_baseline:
+                write_baseline(checks, args.write_baseline)
+                print(f'wrote baseline {args.write_baseline} ({len(checks)} violation(s))', file=sys.stderr)
+            if args.baseline:
+                new_checks, fixed = apply_baseline(checks, args.baseline)
         wrote = False
         if args.html:
             names = ', '.join(os.path.basename(b) for b in args.binary)
@@ -4256,14 +4398,22 @@ def main():
                 print(render_diff_text(diff))
         if checks is not None:
             stream = sys.stderr if (args.json == '-' or args.md == '-') else sys.stdout
-            if checks:
+            failing = checks if new_checks is None else new_checks
+            if new_checks is not None:
+                print(color(f'regspill check: {len(checks)} violation(s), {len(checks) - len(new_checks)} in the '
+                            f'baseline, {len(new_checks)} new' + (f', {sum(f["count"] for f in fixed)} fixed since the '
+                                                                  f'baseline' if fixed else ''),
+                            'SPILL' if new_checks else 'REG'), file=stream)
+            elif checks:
                 print(color(f'regspill check: {len(checks)} violation(s)', 'SPILL'), file=stream)
-                for c in checks:
-                    print(f'  {c["binary"]}: {c["function"]}: {c["rule"]} at 0x{c["addr"]} ({c["src"] or "?"}): {c["msg"]}',
-                          file=stream)
             else:
                 print(color('regspill check: all rules passed', 'REG'), file=stream)
-            return 1 if checks else 0
+            for c in failing:
+                print(f'  {"NEW " if new_checks is not None else ""}{c["binary"]}: {c["function"]}: {c["rule"]} at '
+                      f'0x{c["addr"]} ({c["src"] or "?"}): {c["msg"]}', file=stream)
+            if args.write_baseline and not args.baseline:
+                return 0
+            return 1 if failing else 0
         return 0
     finally:
         for B, _ in binaries:
