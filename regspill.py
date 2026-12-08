@@ -431,13 +431,34 @@ class Dwarf:
         r = self.line_at(cu, addr)
         return f'{os.path.basename(r[0])}:{r[1]}' if r else None
 
+    substitutions = ()      # [(old_prefix, new_prefix)] like GDB's `set substitute-path`
+    source_dirs = ()        # extra directories to look for a source file by name
+
+    def local_path(self, path):
+        """Where a source file recorded in the debug info can be read on this machine."""
+        if not path:
+            return None
+        cands = [path]
+        for old, new in self.substitutions:
+            if path.startswith(old):
+                cands.insert(0, new + path[len(old):])
+        parts = path.replace('\\', '/').split('/')
+        for d in self.source_dirs:
+            for i in range(max(0, len(parts) - 4), len(parts)):       # try the last 1-4 path components
+                cands.append(os.path.join(d, *parts[i:]))
+        for c in cands:
+            if os.path.isfile(c):
+                return c
+        return None
+
     def source_text(self, path, line):
         """The text of a source line, if the file is readable from here."""
         if path not in self._src_cache:
+            lp = self.local_path(path)
             try:
-                with open(path, encoding='utf-8', errors='replace') as fh:
+                with open(lp, encoding='utf-8', errors='replace') as fh:
                     self._src_cache[path] = fh.read().splitlines()
-            except OSError:
+            except (OSError, TypeError):
                 self._src_cache[path] = None
         lines = self._src_cache[path]
         if lines and 0 < line <= len(lines):
@@ -2093,8 +2114,115 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
          'loops': loops, 'hz': hazards, 'frame': frame, 'heat': heat, 'ranges': ranges_info,
          'producer': ctx.producer_of(fdie)}
     F['_objs'], F['_insns'], F['_cfg'], F['_src'], F['_srctext'] = objs, insns, cfg, src_str, src_text
+    F['_dw_line'] = lambda k: src_of[k]
+    F['_inl'] = InlineMap(dw, fdie)
     F['findings'] = make_findings(F, ctx)
     return F
+
+
+# ==========================================================================
+# Inline chains: from an instruction in inlined std:: code back to the user's own call site
+# ==========================================================================
+def _qual_func_name(die):
+    """Namespace/class-qualified name of a function DIE (following abstract_origin)."""
+    d, seen = die, 0
+    while d is not None and 'DW_AT_name' not in d.attributes and seen < 8:
+        nxt = None
+        for k in ('DW_AT_abstract_origin', 'DW_AT_specification'):
+            if k in d.attributes:
+                nxt = d.get_DIE_from_attribute(k)
+                break
+        d, seen = nxt, seen + 1
+    if d is None:
+        return '?'
+    # a member function's definition may hang off the CU; its declaration sits in the class
+    if 'DW_AT_specification' in d.attributes:
+        try:
+            d = d.get_DIE_from_attribute('DW_AT_specification')
+        except Exception:
+            pass
+    name = d.attributes['DW_AT_name'].value.decode(errors='replace') if 'DW_AT_name' in d.attributes else '?'
+    parts = [name]
+    p = d.get_parent()
+    while p is not None and p.tag != 'DW_TAG_compile_unit':
+        if p.tag in ('DW_TAG_namespace', 'DW_TAG_class_type', 'DW_TAG_structure_type', 'DW_TAG_union_type'):
+            n = p.attributes.get('DW_AT_name')
+            parts.append(n.value.decode(errors='replace') if n else '(anonymous)')
+        p = p.get_parent()
+    return '::'.join(reversed(parts))
+
+
+def short_name(name):
+    """Drop template arguments: std::priority_queue<std::pair<...>, ...>::push -> std::priority_queue::push."""
+    out, depth = [], 0
+    for ch in name or '':
+        if ch == '<':
+            depth += 1
+        elif ch == '>' and depth:
+            depth -= 1
+        elif not depth:
+            out.append(ch)
+    return ''.join(out).replace('operator', 'operator ').replace('operator  ', 'operator ').strip()
+
+
+def where_str(f, with_text=True):
+    """'stl_heap.h:231 (from your code at workload.cpp:87 `pq.pop();`, inlined via std::priority_queue::pop
+    → std::pop_heap)' for a finding; just its source when it is already in user code."""
+    src = f.get('src') or ('0x' + f['addr'])
+    if not f.get('user_src') or f.get('user_src') == f.get('src'):
+        return src
+    via = ' → '.join(reversed(f.get('inlined_via') or []))
+    txt = f' `{f["user_text"]}`' if with_text and f.get('user_text') else ''
+    return f'{src} (your code: {f["user_src"]}{txt}' + (f'; inlined via {via}' if via else '') + ')'
+
+
+class InlineMap:
+    """For any address in a function: the chain of inlined calls it sits in, innermost first, and
+    the first source location that is in the user's own code (not a system header)."""
+
+    def __init__(self, dw, fdie):
+        self.dw = dw
+        self.frames = []        # (lo, hi, depth, callee, call_path, call_line)
+
+        def walk(die, depth):
+            for c in die.iter_children():
+                if c.tag == 'DW_TAG_inlined_subroutine':
+                    cf, cl = c.attributes.get('DW_AT_call_file'), c.attributes.get('DW_AT_call_line')
+                    path = dw.file_name(c.cu, cf.value) if cf is not None else None
+                    name = short_name(_qual_func_name(c))
+                    for lo, hi in dw.ranges(c):
+                        self.frames.append((lo, hi, depth, name, path, cl.value if cl is not None else None))
+                    walk(c, depth + 1)
+                elif c.tag == 'DW_TAG_lexical_block':
+                    walk(c, depth)
+        walk(fdie, 0)
+        self._cache = {}
+
+    def at(self, addr, here):
+        """here = (path, line) from the line table. -> {'user_src', 'via': [callee, ...]} (innermost
+        first) or None when the instruction is already in user code and not inlined."""
+        if addr in self._cache:
+            return self._cache[addr]
+        chain = sorted((f for f in self.frames if f[0] <= addr < f[1]), key=lambda f: -f[2])
+        res = None
+        if chain:
+            via, loc = [], here
+            user = None
+            if loc and loc[0] and not is_system(loc[0]):
+                user = loc
+            for f in chain:
+                if user:
+                    break
+                via.append(f[3])
+                if f[4] and f[5] and not is_system(f[4]):
+                    user = (f[4], f[5])
+            res = {'via': via,
+                   'user_src': f'{os.path.basename(user[0])}:{user[1]}' if user else None,
+                   'user_text': (self.dw.source_text(*user) or '').strip() if user else ''}
+            if not via:
+                res = None
+        self._cache[addr] = res
+        return res
 
 
 # ==========================================================================
@@ -2110,6 +2238,12 @@ def make_findings(F, ctx):
         d = {'kind': kind, 'sev': sev, 'addr': f'{objs[k].address:x}', 'row': insns[k][0],
              'src': F['_src'](k), 'line_text': F['_srctext'](k), 'depth': cfg.depth[k], 'msg': msg,
              'asm': f'{objs[k].mnemonic} {objs[k].op_str}'.strip()}
+        inl = F['_inl'].at(objs[k].address, F['_dw_line'](k))
+        if inl:
+            d['inlined_via'] = inl['via']
+            if inl['user_src']:
+                d['user_src'] = inl['user_src']
+                d['user_text'] = inl['user_text']
         h = rows[insns[k][0]].get('h', 0)
         if F['heat']:
             d['heat'] = h
@@ -2515,6 +2649,9 @@ class Binary:
         self.regnames, self.stackregs = ARCHES.get(self.machine, ({}, set()))
         self.fam = reg_families(self.machine, self.regnames)
         self.dw = Dwarf(self.dwarf_elf, self.elf)
+        self.dw.substitutions = [tuple(x.split('=', 1)) for x in (getattr(args, 'substitute_path', None) or [])
+                                 if '=' in x]
+        self.dw.source_dirs = list(getattr(args, 'source_dir', None) or [])
         self.syms = Symbols(self.elf, self.dwarf_elf)
         self.frames = Frames(self.elf, self.dwarf_elf)
         self.md = make_disassembler(self.elf)
@@ -2753,7 +2890,8 @@ def render_text(B, funcs, args):
             for f in top:
                 ht = f'  [{f["heat_pct"]}%]' if f.get('heat_pct') else ''
                 sev_col = 'SPILL' if f['sev'] == 'high' else ('STACK' if f['sev'] == 'medium' else 'dim')
-                w(f'      {color(f"{f["sev"]:<6}", sev_col)} 0x{f["addr"]} {f["src"] or "":<18} {f["msg"]}{ht}')
+                us = f'  [your code: {f["user_src"]}]' if f.get('user_src') and f['user_src'] != f.get('src') else ''
+                w(f'      {color(f"{f["sev"]:<6}", sev_col)} 0x{f["addr"]} {f["src"] or "":<18} {f["msg"]}{us}{ht}')
         if args.asm:
             print('\n'.join(out))
             out.clear()
@@ -2837,7 +2975,11 @@ def render_markdown(binaries, args, diff=None, checks=None):
             w(f['msg'])
             w('')
             if f.get('line_text'):
-                w(f'source: `{f["line_text"]}`')
+                w(f'source: `{f["line_text"]}`' + (f' ({f["src"]})' if f.get('user_src') else ''))
+            if f.get('user_src') and f['user_src'] != f.get('src'):
+                via = ' → '.join(reversed(f.get('inlined_via') or []))
+                w(f'your code: `{f.get("user_text", "")}` ({f["user_src"]})' + (f', inlined via {via}' if via else ''))
+            if f.get('line_text') or f.get('user_src'):
                 w('')
             ctxt = asm_context(F, f['row'], args.context)
             if ctxt:
@@ -3050,7 +3192,8 @@ def run_checks(binaries, rule_file):
             def fail(rule, f_or_addr, msg, src=None):
                 if isinstance(f_or_addr, dict):
                     out.append({'function': F['name'], 'binary': os.path.basename(B.path), 'rule': rule,
-                                'addr': f_or_addr['addr'], 'src': f_or_addr.get('src'), 'msg': msg})
+                                'addr': f_or_addr['addr'], 'src': f_or_addr.get('user_src') or f_or_addr.get('src'),
+                                'msg': msg, 'var': f_or_addr.get('var')})
                 else:
                     out.append({'function': F['name'], 'binary': os.path.basename(B.path), 'rule': rule,
                                 'addr': f_or_addr, 'src': src or f'{F["file"]}:{F["line"]}', 'msg': msg})
@@ -3601,7 +3744,7 @@ function panelFindings(f){
   if (!list.length) return tog + '<p class="muted">No issues in this function.</p>';
   const h = f.heat;
   return tog + `<table class="t"><thead><tr><th>severity</th><th>kind</th><th>what</th><th>source</th><th class="n">address</th>${h?'<th class="n">heat</th>':''}</tr></thead><tbody>` +
-    list.map(x => `<tr class="click" data-go="${cur}|${x.row}|${esc(x.var||'')}"><td><span class="sev ${x.sev}">${x.sev}</span></td><td class="kd">${esc(x.kind)}</td><td>${esc(x.msg)}</td><td class="kd">${esc(x.src||'')}</td><td class="n kd">0x${x.addr}</td>${h?`<td class="n">${x.heat_pct!=null?x.heat_pct+'%':''}</td>`:''}</tr>`).join('') +
+    list.map(x => `<tr class="click" data-go="${cur}|${x.row}|${esc(x.var||'')}"><td><span class="sev ${x.sev}">${x.sev}</span></td><td class="kd">${esc(x.kind)}</td><td>${esc(x.msg)}</td><td class="kd" title="${esc(x.user_src && x.user_src !== x.src ? 'your code: ' + x.user_src + '  ' + (x.user_text||'') + '\ninlined via ' + (x.inlined_via||[]).slice().reverse().join(' → ') : '')}">${esc(x.src||'')}${x.user_src && x.user_src !== x.src ? `<br><span class="muted">← ${esc(x.user_src)}</span>` : ''}</td><td class="n kd">0x${x.addr}</td>${h?`<td class="n">${x.heat_pct!=null?x.heat_pct+'%':''}</td>`:''}</tr>`).join('') +
     '</tbody></table>' + (all.length > 300 ? `<p class="muted">${all.length - 300} more not shown.</p>` : '');
 }
 function panelLoops(f){
@@ -3722,7 +3865,8 @@ def html_function(F):
             'ev': [{'r': e['r'], 'v': e['v'], 'k': e['k']} for e in F['ev']],
             'hz': [{'r': h['r'], 'kind': h['kind'], 'sev': h['sev'], 'msg': h['msg']} for h in F['hz']],
             'loops': F['loops'], 'frame': F['frame'], 'heat': F.get('heat'), 'types': F.get('types', []),
-            'findings': [{k: f.get(k) for k in ('kind', 'sev', 'msg', 'src', 'addr', 'row', 'var', 'heat_pct')}
+            'findings': [{k: f.get(k) for k in ('kind', 'sev', 'msg', 'src', 'addr', 'row', 'var', 'heat_pct',
+                                               'user_src', 'user_text', 'inlined_via')}
                          for f in F['findings']],
             'md': F.get('md', '')}
 
@@ -3773,7 +3917,7 @@ def function_md_for_copy(F, B, args):
     if top:
         out += ['#### Findings', '']
         for i, f in enumerate(top, 1):
-            out.append(f'{i}. [{f["sev"]}] {f["kind"]} at 0x{f["addr"]} ({f["src"] or "?"}'
+            out.append(f'{i}. [{f["sev"]}] {f["kind"]} at 0x{f["addr"]} ({where_str(f, False)}'
                        f'{", loop depth " + str(f["depth"]) if f["depth"] else ""}'
                        f'{", " + str(f["heat_pct"]) + "% of samples" if f.get("heat_pct") else ""}): {f["msg"]}')
             if f.get('line_text'):
@@ -3845,6 +3989,10 @@ def main():
     g = ap.add_argument_group('debug info')
     g.add_argument('--debug-file', metavar='FILE', help='separate debug file (default: build-id / .gnu_debuglink lookup)')
     g.add_argument('--debug-dir', metavar='DIR', action='append', help='extra debug-file directory (like GDB); repeatable')
+    g.add_argument('--substitute-path', metavar='OLD=NEW', action='append',
+                   help='read sources recorded under OLD from NEW (like GDB); repeatable')
+    g.add_argument('--source-dir', metavar='DIR', action='append',
+                   help='extra directory to find source files in by name; repeatable')
     g = ap.add_argument_group('output (default: text on stdout)')
     g.add_argument('--html', metavar='OUT.html', help='interactive page')
     g.add_argument('--open', action='store_true', help='open the --html page in a browser')
