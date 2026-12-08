@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+/build/
+*.html
+*.data
+*.data.old
+callgrind.out.*
+.pytest_cache/

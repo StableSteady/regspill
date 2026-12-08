@@ -1,0 +1,3 @@
+# rules for code we cannot annotate
+dijkstra*: no-heavy-calls, max-frame=256
+sort_orders: no-calls-in-loops

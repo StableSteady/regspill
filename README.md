@@ -1,0 +1,64 @@
+# regspill
+
+See where C/C++ variables live in a compiled ELF binary (a register, a stack slot, or nowhere) and
+what that costs, instruction by instruction. Built for analysing latency-sensitive code compiled
+with GCC or Clang.
+
+It reads the compiler's DWARF debug info (in the binary or in a separate `.debug` file found via
+build-id or `.gnu_debuglink`), disassembles each function, and reports:
+
+- **Variable locations** per instruction, with stack slots shown as the operand the asm uses
+  (`[rsp + 0x1c]`) and normalised to offsets from the CFA, so every access to a slot is found
+  whether it goes through `rsp`, `rbp` or a `lea`'d pointer.
+- **Spills and reloads** (`↓ x` / `↑ x`), **register copies** made after reloads (the debug info
+  keeps naming the stack slot; regspill follows the register through the control flow), and
+  **compiler temporaries** spilled with no source variable.
+- **Loops** from the control-flow graph, and stores/reloads/calls inside them.
+- **Profile heat** from `perf` or `callgrind`, per instruction, loop and function.
+- **llvm-mca** cycles-per-iteration estimates for inner loops.
+- **Latency hazards**: division, atomics, fences, indirect / PLT / heavy calls (allocation, I/O,
+  locks, TLS helpers, `memcpy`), store-forwarding stalls and round trips, Intel JCC-erratum
+  branches, AVX/SSE mixing, stack probes, stack protector, large frames.
+- **Stack frame layout** and **struct layouts** (holes, padding, cache lines), cold split parts.
+- **Diff** of two builds per function and source line, and **CI rules** checked from source
+  comments.
+
+Outputs: an interactive HTML page, text, Markdown written for LLMs, JSON, and an MCP server for
+agents.
+
+## Install
+
+```
+pip install -r requirements.txt        # pyelftools, capstone
+```
+
+Optional: `llvm-mca` (LLVM) for loop estimates, `perf` or `valgrind` for heat, `c++filt` for
+demangling, `objcopy` for zstd-compressed debug sections.
+
+## Use
+
+```
+g++ -O3 -g app.cpp -o app                              # or keep debug info in a separate file
+./regspill.py app -f hotPath --html view.html --open   # interactive view
+./regspill.py app --perf perf.data --md report.md      # ranked findings for an LLM / a human
+./regspill.py app --json report.json                   # everything, machine readable
+./regspill.py app --check --rules examples/rules.txt   # CI gate (exit 1 on violations)
+./regspill.py app_old app_new --diff                   # what changed between two builds
+./regspill.py --help                                   # all options
+```
+
+Profiles: `perf record -e cycles:pp -g ./app` then `--perf perf.data`, or
+`valgrind --tool=callgrind --dump-instr=yes --demangle=no ./app` then `--callgrind callgrind.out.N`.
+
+## Examples
+
+`examples/sample.cpp` has one function per storage outcome (registers, address taken, register
+pressure, struct by value, reload before a loop). `examples/workload.cpp` is a bigger mix (SHA-256,
+Dijkstra, sort, an LZ77 compressor, a 4-lane hash) annotated with `// regspill:` rules.
+
+## Limits
+
+Only x86-64 is tested; AArch64/ARM/RISC-V paths exist but are unverified. Split DWARF
+(`.dwo`/`.dwp`) is not supported. Locations are the compiler's own account in the debug info;
+Clang sometimes ends a location where it briefly spills. llvm-mca assumes L1 hits and perfect
+branch prediction.
