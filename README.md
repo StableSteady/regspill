@@ -24,7 +24,7 @@ build-id or `.gnu_debuglink`), disassembles each function, and reports:
   comments.
 
 Outputs: an interactive HTML page, text, Markdown written for LLMs, JSON, and an MCP server for
-agents.
+agents (see [docs/LLM.md](docs/LLM.md)).
 
 ## Install
 
@@ -45,7 +45,11 @@ g++ -O3 -g app.cpp -o app                              # or keep debug info in a
 ./regspill.py app --check --rules examples/rules.txt   # CI gate (exit 1 on violations)
 ./regspill.py app_old app_new --diff                   # what changed between two builds
 ./regspill.py --help                                   # all options
+claude mcp add regspill -- python3 $PWD/regspill_mcp.py   # let an agent query it (docs/LLM.md)
 ```
+
+Binaries built elsewhere: `--substitute-path /build/src=/home/me/src` or `--source-dir DIR` so
+source lines and `// regspill:` rules are found.
 
 Profiles: `perf record -e cycles:pp -g ./app` then `--perf perf.data`, or
 `valgrind --tool=callgrind --dump-instr=yes --demangle=no ./app` then `--callgrind callgrind.out.N`.

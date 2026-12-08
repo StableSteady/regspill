@@ -1866,6 +1866,9 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
             cr = cfa_ranges(loc, k, v.size) if loc.kind in (STACK, MEM) else []
             if loc.kind == MEM and cr:
                 loc = Loc(STACK, loc.desc.replace('memory', 'stack'), loc.targets)   # pointer that is really sp/fp-based
+            elif loc.kind == STACK and not cr and loc.targets and all(t[0] == 'mem' for t in loc.targets):
+                # rbp/x29 used as an ordinary register (no frame pointer): memory through a pointer, not the stack
+                loc = Loc(MEM, loc.desc.replace('stack', 'memory'), loc.targets)
             slots = [sm.fmt(c) for c, _ in cr]
             regs = [regnames.get(t[1], f'reg{t[1]}') for t in loc.targets if t[0] == 'reg']
             if loc.kind == REG or (regs and not slots):
@@ -1874,6 +1877,8 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
                 label = ' '.join(s.replace(' ', '') for s in slots) + (' +' + ','.join(regs) if regs else '')
             elif loc.kind == VALUE:
                 label = '= ' + loc.desc.replace('computed = ', '').replace('constant (folded away)', 'const')
+                if len(label) > 40 or '(' in label and ')' not in label:
+                    label = '= (computed from other values)' if len(label) > 40 else label
             else:
                 label = loc.desc
             cur = {'r0': ri, 'r1': ri, 'k': loc.kind, 'lab': label, 'd': loc.desc,
@@ -2708,9 +2713,13 @@ class Binary:
             self._prod[off] = p.value.decode(errors='replace') if p else None
         return self._prod[off]
 
-    def analyze(self, args):
-        """Analyse matching functions. -> list of function models."""
-        funcs = collect_functions(self.dw, args.all)
+    def functions(self, include_system=False):
+        """[(display name, linkage name, fdie, ranges, decl path)] for every function with code, by address."""
+        key = bool(include_system)
+        cache = self.__dict__.setdefault('_fn_cache', {})
+        if key in cache:
+            return cache[key]
+        funcs = collect_functions(self.dw, include_system)
         dem = demangle([self.dw.linkage_name(d) for d, _, _ in funcs])
         out = []
         for fdie, franges, fpath in sorted(funcs, key=lambda t: t[1][0][0]):
@@ -2720,7 +2729,23 @@ class Binary:
             base_n = ln or self.dw.name(fdie)
             if sym and base_n and sym != base_n and sym.startswith(base_n + '.'):
                 fname += f' [clone {sym[len(base_n):]}]'          # GCC .constprop/.isra/.part clones
-            if args.func and not any(s in fname for s in args.func):
+            out.append((fname, ln, fdie, franges, fpath))
+        cache[key] = out
+        return out
+
+    def heat_of(self, franges):
+        if not self.heat:
+            return 0
+        return sum(c for a, c in self.heat.counts.items() if any(lo <= a < hi for lo, hi in franges))
+
+    def analyze(self, args, only=None):
+        """Analyse matching functions (or exactly the display names in `only`). -> list of function models."""
+        out = []
+        for fname, ln, fdie, franges, fpath in self.functions(args.all):
+            if only is not None:
+                if fname not in only:
+                    continue
+            elif args.func and not any(s in fname for s in args.func):
                 continue
             cls = self.cls_for(fdie)
             vars_ = []
@@ -2778,7 +2803,7 @@ class Binary:
                             table.setdefault(f'{lay["name"]}#{lay["size"]}', lay)
         for lay in table.values():
             lay.pop('_path', None)
-        self.types = table
+        self.types = {**getattr(self, 'types', {}), **table}
         for F in funcs:
             for v in F['vars']:
                 v.pop('_die', None)
@@ -3198,7 +3223,7 @@ def render_struct_md(lay):
 # ==========================================================================
 # JSON
 # ==========================================================================
-SCHEMA = 'regspill/2'
+SCHEMA = 'regspill/3'
 
 
 def function_json(F):
@@ -3224,11 +3249,14 @@ def function_json(F):
         'heat': F.get('heat'), 'frame': F['frame'], 'code_ranges': [
             {'from': hex(r['lo']), 'to': hex(r['hi']), 'section': r['section'], 'symbol': r['symbol'], 'cold': r['cold']}
             for r in F['ranges']],
-        'loops': [{k: v for k, v in L.items() if k not in ('hdr_row',)} for L in F['loops']],
+        'loops': [{**{k: v for k, v in L.items() if k not in ('hdr_row',)}, 'header': '0x' + L['header']}
+                  for L in F['loops']],
         'variables': vars_,
         'events': [{'address': '0x' + a(e['r']), 'kind': e['k'], 'variable': F['vars'][e['v']]['n']} for e in F['ev']],
-        'issues': [{k: v for k, v in g.items() if k not in ('row',)} for g in group_findings(F['findings'])],
-        'findings': [{k: v for k, v in f.items() if k not in ('row',)} for f in F['findings']],
+        'issues': [{**{k: v for k, v in g.items() if k not in ('row',)}, 'addrs': ['0x' + x for x in g['addrs']]}
+                   for g in group_findings(F['findings'])],
+        'findings': [{**{k: v for k, v in f.items() if k not in ('row',)}, 'addr': '0x' + f['addr']}
+                     for f in F['findings']],
         'types': F.get('types', []),
     }
 
@@ -4087,7 +4115,7 @@ EPILOG = """examples:
   regspill.py app --perf perf.data --html view.html       with profile heat (perf record -e cycles ./app)
   regspill.py app --callgrind callgrind.out.123 ...       heat from valgrind --tool=callgrind --dump-instr=yes --demangle=no
   regspill.py app --md - -f hotPath                       Markdown report for an LLM, on stdout
-  regspill.py app --json report.json                      everything, machine-readable (schema regspill/2)
+  regspill.py app --json report.json                      everything, machine-readable (schema regspill/3, see docs/json-schema.md)
   regspill.py app --check [--rules rules.txt]             CI gate: exit 1 if a rule is broken (see --rules-help)
   regspill.py old_build new_build --diff [--html d.html]  what changed between two builds
   regspill.py app --struct Order                          include a struct's layout
@@ -4097,9 +4125,7 @@ for LLMs and agents: prefer --md (ranked findings with source lines and asm cont
 and --md-asm-limit bound the size. Exit codes: 0 ok, 1 check failed, 2 no usable debug info / bad input."""
 
 
-def main():
-    if hasattr(signal, 'SIGPIPE'):
-        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+def build_parser():
     ap = argparse.ArgumentParser(
         prog='regspill.py', formatter_class=argparse.RawDescriptionHelpFormatter, epilog=EPILOG,
         description='Where C/C++ variables live (registers, stack, nowhere), plus loops, heat, latency hazards '
@@ -4150,6 +4176,21 @@ def main():
     g.add_argument('--rules', metavar='FILE', help='rules file (pattern: rules); implies --check')
     g.add_argument('--rules-help', action='store_true', help='list the rules')
     g.add_argument('--diff', action='store_true', help='compare two binaries (old new)')
+    return ap
+
+
+def default_args(**overrides):
+    """Options as the CLI would set them, for library use (e.g. the MCP server)."""
+    args = build_parser().parse_args(['_'])
+    for k, v in overrides.items():
+        setattr(args, k, v)
+    return args
+
+
+def main():
+    if hasattr(signal, 'SIGPIPE'):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    ap = build_parser()
     if '--rules-help' in sys.argv:
         print(RULES_HELP)
         return 0
