@@ -62,9 +62,16 @@ Profiles: `perf record -e cycles:pp -g ./app` then `--perf perf.data`, or
 pressure, struct by value, reload before a loop). `examples/workload.cpp` is a bigger mix (SHA-256,
 Dijkstra, sort, an LZ77 compressor, a 4-lane hash) annotated with `// regspill:` rules.
 
+## Tests
+
+```
+python3 -m pytest -q tests/      # compiles examples/ with g++, checks results against known asm facts
+```
+
 ## Limits
 
-Only x86-64 is tested; AArch64/ARM/RISC-V paths exist but are unverified. Split DWARF
+Only x86-64 is tested; AArch64/ARM/RISC-V paths exist but are unverified. Arrays walked by an
+advancing pointer are not attributed to the array. Split DWARF
 (`.dwo`/`.dwp`) is not supported. Locations are the compiler's own account in the debug info;
 Clang sometimes ends a location where it briefly spills. llvm-mca assumes L1 hits and perfect
 branch prediction.
