@@ -26,6 +26,7 @@ import argparse
 import bisect
 import fnmatch
 import json
+import math
 import os
 import re
 import shutil
@@ -1808,7 +1809,7 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
                     nm = syms.got.get(o.address + o.size + mo.disp)
                     if nm:
                         call_names[k] = nm
-    dem = demangle(list(call_names.values()))
+    dem = demangle([nm.split('@')[0] for nm in call_names.values()])
     for k, nm in call_names.items():
         pretty = dem(nm.split('@')[0]) + ('@plt' if nm.endswith('@plt') else '')
         rows[insns[k][0]]['cn'] = pretty
@@ -2102,7 +2103,7 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
             if c:
                 rows[insns[k][0]]['h'] = c
         heat = {'total': tot, 'share': (100.0 * tot / ctx.heat.total_bin) if ctx.heat.total_bin else 0.0,
-                'unit': ctx.heat.unit, 'max': max(counts) if counts else 0}
+                'unit': ctx.heat.unit, 'max': max(counts) if counts else 0, 'bin_total': ctx.heat.total_bin}
         for L in loops:
             L['heat'] = sum(counts[k] for k in L['_ks'])
     for L in loops:
@@ -2216,6 +2217,7 @@ class InlineMap:
                 via.append(f[3])
                 if f[4] and f[5] and not is_system(f[4]):
                     user = (f[4], f[5])
+            via = [v for i, v in enumerate(via) if i == 0 or v != via[i - 1]]
             res = {'via': via,
                    'user_src': f'{os.path.basename(user[0])}:{user[1]}' if user else None,
                    'user_text': (self.dw.source_text(*user) or '').strip() if user else ''}
@@ -2292,11 +2294,15 @@ def make_findings(F, ctx):
             base(k, 'loop-estimate', 'info',
                  f'loop at {L["line"] or L["header"]} ({L["insns"]} instructions): ~{m["cycles_per_iter"]} cycles/iteration '
                  f'on {m["cpu"]} (llvm-mca, assumes L1 hits and perfect prediction)', loop=L['id'])
+    bin_tot = F['heat']['bin_total'] if F['heat'] else 0
     for f in out:
-        w = SEV_W[f['sev']] * (1 + f['depth'])
-        if F['heat'] and heat_tot:
-            w *= 1 + 20 * f.get('heat', 0) / heat_tot
-        f['score'] = round(w, 2)
+        if bin_tot:
+            # with a profile, what actually runs dominates: cold code sinks, hot code rises
+            f['heat_all_pct'] = round(100.0 * f.get('heat', 0) / bin_tot, 2)
+            w = SEV_W[f['sev']] * (1 + 0.5 * f['depth']) * (0.2 + 20 * math.sqrt(f.get('heat', 0) / bin_tot))
+        else:
+            w = SEV_W[f['sev']] * (1 + f['depth'])
+        f['score'] = round(w, 3)
     out.sort(key=lambda f: (-f['score'], int(f['addr'], 16)))
     return out
 
@@ -2902,6 +2908,110 @@ def render_text(B, funcs, args):
 
 
 # ==========================================================================
+# Issues: findings grouped for reading, with things to try
+# ==========================================================================
+HINTS = {
+    'reload-in-loop': 'More values are live here than registers (often because of a call in the loop). Try: fewer '
+                      'live values across the loop body, make the call inlinable or move it out, split the loop, or '
+                      'move the rare path into a [[gnu::cold]] function.',
+    'spill-in-loop': 'Same cause as a reload in the loop: register pressure, often from a call. Try: fewer live values, '
+                     'inline or hoist the call, split the loop.',
+    'call-in-loop': 'A call kills all caller-saved registers. Try: make the callee visible and inlinable (header, '
+                    '-flto, [[gnu::always_inline]]), hoist it out of the loop, or batch the work.',
+    'heavy-call': 'Keep this off the hot path: pre-allocate/reserve, pools or arenas instead of new/malloc, an async '
+                  'logger instead of printf, fixed-size copies instead of memcpy with a run-time size, '
+                  '-ftls-model=initial-exec for TLS, hoist function-local statics.',
+    'sf-stall': 'Data is written in pieces and read back as one wider value. Try: build the value in registers, '
+                'write and read with the same width, or avoid materialising it in memory (pass by value).',
+    'sf-trip': 'A value round-trips through memory (spill, or a local whose address is taken). Try: keep it in a '
+               'register (fewer live values, no address-taking, pass by value).',
+    'div': 'Divide by a constant or a power of two, use a precomputed reciprocal (e.g. libdivide), or restructure '
+           'to avoid the division in the loop.',
+    'fp-div': 'Multiply by a precomputed reciprocal if the precision allows.',
+    'atomic': 'Every locked RMW is a full barrier on x86. Try: per-thread counters, batching, or plain stores with '
+              'release semantics where only one writer exists.',
+    'fence': 'On x86 acquire/release loads and stores need no fence; check whether seq_cst is really needed.',
+    'indirect-call': 'Devirtualise (final, templates/CRTP, a switch on a type tag) so the call can be inlined.',
+    'indirect-jump': 'A dense switch became a jump table; test the hot case first or reorder the cases.',
+    'jcc-erratum': 'If targeting Skylake-derived Intel cores: -Wa,-mbranches-within-32B-boundaries (GCC) or '
+                   '-mbranches-within-32B-boundaries (Clang).',
+    'large-frame': 'Move big buffers off the stack (member, thread_local, preallocated) so a call does not touch '
+                   'several new pages.',
+    'stack-probe': 'Comes with a frame over a page and -fstack-clash-protection; a smaller frame removes it.',
+    'avx-sse-mix': 'Compile the translation unit consistently with -mavx/-mavx2 or ensure vzeroupper before SSE code.',
+    'loop-align': '-falign-loops=32 (or 64) for a tiny hot loop, then measure.',
+    'stack-protector': 'If acceptable for this code: __attribute__((no_stack_protector)) (GCC 11+) or '
+                       '-fno-stack-protector on the hot translation unit.',
+}
+SEV_ORDER = {'high': 3, 'medium': 2, 'low': 1, 'info': 0}
+
+
+def compact_sig(name):
+    """dijkstra(std::vector<std::vector<Edge, ...>> const&, int) -> dijkstra(std::vector<…> const&, int)"""
+    out, depth = [], 0
+    for ch in name or '':
+        if ch == '<':
+            if depth == 0:
+                out.append('<…')
+            depth += 1
+        elif ch == '>' and depth:
+            depth -= 1
+            if depth == 0:
+                out.append('>')
+        elif not depth:
+            out.append(ch)
+    return ''.join(out)
+
+
+def group_findings(findings, include_info=False):
+    """Merge findings on the same instruction, and the same kind at the same source line, into issues."""
+    by_addr = {}
+    for f in findings:
+        if f['sev'] == 'info' and not include_info:
+            continue
+        g = by_addr.get(f['addr'])
+        if g is None:
+            g = by_addr[f['addr']] = {'addrs': [f['addr']], 'row': f['row'], 'kinds': [], 'msgs': [], 'vars': [],
+                                      'sev': f['sev'], 'score': f['score'], 'depth': f['depth'],
+                                      'src': f.get('src'), 'line_text': f.get('line_text'),
+                                      'user_src': f.get('user_src'), 'user_text': f.get('user_text'),
+                                      'inlined_via': f.get('inlined_via'), 'heat': f.get('heat', 0),
+                                      'heat_pct': f.get('heat_pct'), 'heat_all_pct': f.get('heat_all_pct'),
+                                      'count': 1}
+        if f['kind'] not in g['kinds']:
+            g['kinds'].append(f['kind'])
+        if f['msg'] not in g['msgs']:
+            g['msgs'].append(f['msg'])
+        if f.get('var') and f['var'] not in g['vars']:
+            g['vars'].append(f['var'])
+        if SEV_ORDER[f['sev']] > SEV_ORDER[g['sev']]:
+            g['sev'] = f['sev']
+        g['score'] = max(g['score'], f['score'])
+    merged = {}
+    for g in by_addr.values():
+        key = (tuple(g['kinds']), tuple(g['vars']), g['user_src'] or g['src'] or g['addrs'][0])
+        m = merged.get(key)
+        if m is None:
+            merged[key] = g
+        else:
+            m['addrs'] += g['addrs']
+            m['count'] += 1
+            m['score'] = max(m['score'], g['score'])
+            m['heat'] = (m.get('heat') or 0) + (g.get('heat') or 0)
+            if g.get('heat_pct') is not None:
+                m['heat_pct'] = round((m.get('heat_pct') or 0) + g['heat_pct'], 1)
+            if g.get('heat_all_pct') is not None:
+                m['heat_all_pct'] = round((m.get('heat_all_pct') or 0) + g['heat_all_pct'], 2)
+    out = list(merged.values())
+    for g in out:
+        g['score'] = round(g['score'] * (1 + 0.1 * (len(g['kinds']) - 1)) * (1 + 0.1 * math.log2(g['count'])), 3)
+        g['hints'] = [HINTS[k] for k in g['kinds'] if k in HINTS]
+        g['title'] = ' + '.join(g['kinds']) + (f' ({", ".join("`" + v + "`" for v in g["vars"])})' if g['vars'] else '')
+    out.sort(key=lambda g: (-g['score'], int(g['addrs'][0], 16)))
+    return out
+
+
+# ==========================================================================
 # Markdown for LLMs
 # ==========================================================================
 MD_LEGEND = """How to read this report (regspill):
@@ -2956,49 +3066,70 @@ def render_markdown(binaries, args, diff=None, checks=None):
         for F in ordered:
             m = func_metrics(F)
             top = next((f for f in F['findings'] if f['sev'] != 'info'), None)
-            w(f'| `{F["name"][:70]}` | {F["file"]}:{F["line"]} | {F["size"]} | {m["frame"]} | {m["loops"]} | '
+            w(f'| `{compact_sig(F["name"])}` | {F["file"]}:{F["line"]} | {F["size"]} | {m["frame"]} | {m["loops"]} | '
               f'{m["spilled_vars"]}+{m["temps"]} tmp | {m["reloads_in_loops"]} | '
               f'{(top["sev"] + ": " + top["kind"]) if top else "-"} |' + (f' {m["heat_pct"]}% |' if B.heat else ''))
         w('')
-        allf = [(F, f) for F in funcs for f in F['findings'] if f['sev'] != 'info']
-        allf.sort(key=lambda p: -p[1]['score'])
-        w(f'## Top findings{tag}')
+        allg = [(F, g) for F in funcs for g in group_findings(F['findings'])]
+        allg.sort(key=lambda p: -p[1]['score'])
+        w(f'## Top issues{tag}')
         w('')
-        if not allf:
-            w('No findings above info level.')
-        for i, (F, f) in enumerate(allf[:args.max_findings], 1):
-            loc = f'{f["src"]}' if f['src'] else f'0x{f["addr"]}'
-            ht = f', {f["heat_pct"]}% of the function\'s {F["heat"]["unit"]}' if f.get('heat_pct') else ''
-            w(f'### {i}. [{f["sev"]}] {f["kind"]} in `{F["name"]}` at 0x{f["addr"]} ({loc}'
-              f'{", loop depth " + str(f["depth"]) if f["depth"] else ""}{ht})')
-            w('')
-            w(f['msg'])
-            w('')
-            if f.get('line_text'):
-                w(f'source: `{f["line_text"]}`' + (f' ({f["src"]})' if f.get('user_src') else ''))
-            if f.get('user_src') and f['user_src'] != f.get('src'):
-                via = ' → '.join(reversed(f.get('inlined_via') or []))
-                w(f'your code: `{f.get("user_text", "")}` ({f["user_src"]})' + (f', inlined via {via}' if via else ''))
-            if f.get('line_text') or f.get('user_src'):
-                w('')
-            ctxt = asm_context(F, f['row'], args.context)
-            if ctxt:
-                w('```asm')
-                w(ctxt)
-                w('```')
-                w('')
-        if len(allf) > args.max_findings:
-            w(f'({len(allf) - args.max_findings} lower-ranked findings omitted; raise --max-findings to see them)')
+        if not allg:
+            w('No issues above info level.')
+        for i, (F, g) in enumerate(allg[:args.max_findings], 1):
+            w(render_issue_md(F, g, i, args.context))
+        if len(allg) > args.max_findings:
+            w(f'({len(allg) - args.max_findings} lower-ranked issues omitted; raise --max-findings to see them)')
             w('')
         for F in ordered[:args.max_functions]:
             w(render_function_md(F, B, args))
     return '\n'.join(out)
 
 
+def render_issue_md(F, g, i, context, with_fn=True):
+    out = []
+    w = out.append
+    loc = g['src'] or '0x' + g['addrs'][0]
+    where = [loc]
+    if g['depth']:
+        where.append(f'loop depth {g["depth"]}')
+    if F.get('heat'):
+        where.append(f'{g.get("heat_all_pct") or 0}% of all {F["heat"]["unit"]}' if g.get('heat_all_pct')
+                     else f'no {F["heat"]["unit"]}')
+    at = ', '.join('0x' + a for a in g['addrs'][:4]) + (f' (+{len(g["addrs"]) - 4})' if len(g['addrs']) > 4 else '')
+    fn = f' in `{compact_sig(F["name"])}`' if with_fn else ''
+    w(f'### {i}. [{g["sev"]}] {g["title"]}{fn} at {at} ({", ".join(x for x in where if x)})')
+    w('')
+    for m in g['msgs'][:4]:
+        w(f'- {m}')
+    if g['count'] > 1:
+        w(f'- (same issue at {g["count"]} instructions)')
+    w('')
+    if g.get('user_src') and g['user_src'] != g.get('src'):
+        via = ' → '.join(reversed(g.get('inlined_via') or []))
+        w(f'your code: `{g.get("user_text", "")}` ({g["user_src"]})' + (f', inlined via {via}' if via else ''))
+        if g.get('line_text'):
+            w(f'library line: `{g["line_text"]}` ({g["src"]})')
+        w('')
+    elif g.get('line_text'):
+        w(f'source: `{g["line_text"]}`')
+        w('')
+    ctxt = asm_context(F, g['row'], context)
+    if ctxt:
+        w('```asm')
+        w(ctxt)
+        w('```')
+        w('')
+    if g['hints']:
+        w('things to try: ' + ' '.join(dict.fromkeys(g['hints'])))
+        w('')
+    return '\n'.join(out)
+
+
 def render_function_md(F, B, args):
     out = []
     w = out.append
-    w(f'### Function `{F["name"]}`')
+    w(f'### Function `{compact_sig(F["name"])}`')
     w('')
     m = func_metrics(F)
     fr = F['frame']
@@ -3087,7 +3218,8 @@ def function_json(F):
                                  'how': c['how'], 'at': ('0x' + c['from']) if c.get('from') else None}
                                 for c in v.get('cp', [])]})
     return {
-        'name': F['name'], 'linkage_name': F['linkage'], 'file': F['file'], 'line': F['line'],
+        'name': F['name'], 'short_name': compact_sig(F['name']), 'linkage_name': F['linkage'],
+        'file': F['file'], 'line': F['line'],
         'address': '0x' + F['addr'], 'size': F['size'], 'compiler': F.get('producer'),
         'heat': F.get('heat'), 'frame': F['frame'], 'code_ranges': [
             {'from': hex(r['lo']), 'to': hex(r['hi']), 'section': r['section'], 'symbol': r['symbol'], 'cold': r['cold']}
@@ -3095,6 +3227,7 @@ def function_json(F):
         'loops': [{k: v for k, v in L.items() if k not in ('hdr_row',)} for L in F['loops']],
         'variables': vars_,
         'events': [{'address': '0x' + a(e['r']), 'kind': e['k'], 'variable': F['vars'][e['v']]['n']} for e in F['ev']],
+        'issues': [{k: v for k, v in g.items() if k not in ('row',)} for g in group_findings(F['findings'])],
         'findings': [{k: v for k, v in f.items() if k not in ('row',)} for f in F['findings']],
         'types': F.get('types', []),
     }
@@ -3907,24 +4040,17 @@ def _dest_src(machine, mnemonic, op_str):
 
 def function_md_for_copy(F, B, args):
     """Self-contained Markdown about one function, for pasting into an LLM chat."""
-    out = [f'# regspill: `{F["name"]}`', '']
+    out = [f'# regspill: `{compact_sig(F["name"])}`', '', f'full name: `{F["name"]}`']
     out.append(f'binary `{os.path.basename(B.path)}` ({B.machine.replace("EM_", "")})' +
                (f', compiler `{F["producer"]}`' if F.get('producer') else ''))
     if B.heat:
         out.append(f'profile: {B.heat.source}')
     out += ['', MD_LEGEND, '', render_function_md(F, B, args)]
-    top = [f for f in F['findings'] if f['sev'] != 'info'][:12]
-    if top:
-        out += ['#### Findings', '']
-        for i, f in enumerate(top, 1):
-            out.append(f'{i}. [{f["sev"]}] {f["kind"]} at 0x{f["addr"]} ({where_str(f, False)}'
-                       f'{", loop depth " + str(f["depth"]) if f["depth"] else ""}'
-                       f'{", " + str(f["heat_pct"]) + "% of samples" if f.get("heat_pct") else ""}): {f["msg"]}')
-            if f.get('line_text'):
-                out.append(f'   source: `{f["line_text"]}`')
-            ctxt = asm_context(F, f['row'], 2)
-            if ctxt:
-                out += ['   ```asm'] + ['   ' + l for l in ctxt.splitlines()] + ['   ```']
+    issues = group_findings(F['findings'])[:12]
+    if issues:
+        out += ['#### Issues', '']
+        for i, g in enumerate(issues, 1):
+            out.append(render_issue_md(F, g, i, 2, with_fn=False))
     out.append('')
     out.append('Full disassembly with locations:')
     out.append('```asm')
