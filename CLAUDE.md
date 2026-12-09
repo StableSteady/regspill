@@ -36,9 +36,10 @@ WSL2; use callgrind for profiles (`--callgrind`).
   commands) and paste the output. `--doctor` prints no names, paths or source by design; keep it
   that way when changing it (`test_doctor_is_safe_to_share`).
 - Reproduce reported problems locally by building `examples/` in the matching setup.
-- Open item: the user's work binary showed only compiler temporaries. The likely causes (`-g1` /
-  `-gline-tables-only`, split DWARF) are now handled and warned about; waiting for a `--doctor`
-  report to confirm.
+- The user's work build (from their `--doctor` report): GCC 13.4, `-std=c++20 -O3 -march=x86-64-v3
+  -mtune=raptorlake`, AES/PCLMUL/VAES/VPCLMULQDQ/MOVDIRI, `-flto -fuse-linker-plugin`, `-gz=zlib`,
+  separate debug file, about 3000 functions and 8 MB of code. It was built with `-ggdb1` (no variables:
+  only temporaries showed); the fix is `-ggdb` on compile and link lines. No llvm-mca there.
 
 ## Debug-info setups covered (keep them working)
 

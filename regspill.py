@@ -717,6 +717,22 @@ class Dwarf:
             d, seen = nxt, seen + 1
         return None
 
+    def decl_file(self, die):
+        """Full path of the file a DIE was declared in, following abstract_origin/specification. The file
+        number belongs to the unit of the DIE that carries it: with LTO, concrete functions live in link-time
+        units while their declarations stay in compile-time units with other file tables."""
+        d, seen = die, 0
+        while d is not None and seen < 8:
+            if 'DW_AT_decl_file' in d.attributes:
+                return self.file_name(d.cu, d.attributes['DW_AT_decl_file'].value)
+            nxt = None
+            for k in ('DW_AT_abstract_origin', 'DW_AT_specification'):
+                if k in d.attributes:
+                    nxt = d.get_DIE_from_attribute(k)
+                    break
+            d, seen = nxt, seen + 1
+        return None
+
     def name(self, die):
         v = self.attr_via_origin(die, 'DW_AT_name')
         return v.decode(errors='replace') if isinstance(v, bytes) else (v or '(unnamed)')
@@ -841,13 +857,19 @@ class Frames:
 
     def __init__(self, code_elf, dwarf_elf):
         self.fdes = []
+        self.error = None
         entries = []
-        try:   # .eh_frame is only real in the binary that has the code (NOBITS in a .debug file)
-            eh = code_elf.get_section_by_name('.eh_frame')
-            if eh is not None and eh['sh_type'] != 'SHT_NOBITS':
-                entries += code_elf.get_dwarf_info().EH_CFI_entries()
-        except Exception:
-            pass
+        # .eh_frame is only real in the binary that has the code (NOBITS in a .debug file). If that file's
+        # DWARF cannot be read (zstd-compressed .debug_* sections), its decompressed copy has the same .eh_frame.
+        for elf in (code_elf, dwarf_elf):
+            try:
+                eh = elf.get_section_by_name('.eh_frame')
+                if eh is not None and eh['sh_type'] != 'SHT_NOBITS':
+                    entries += elf.get_dwarf_info().EH_CFI_entries()
+                    self.error = None
+                    break
+            except Exception as exc:
+                self.error = f'{type(exc).__name__}: {exc}'
         try:
             df = dwarf_elf.get_section_by_name('.debug_frame')
             if df is not None and df['sh_type'] != 'SHT_NOBITS':
@@ -1307,8 +1329,7 @@ def collect_functions(dw, include_system):
                 if d.tag == 'DW_TAG_subprogram':
                     r = dw.ranges(d)
                     if r:  # concrete code, not just a declaration / abstract instance
-                        fidx = dw.attr_via_origin(d, 'DW_AT_decl_file')
-                        path = dw.file_name(cu, fidx) if fidx is not None else None
+                        path = dw.decl_file(d)
                         if include_system or not is_system(path):
                             funcs.append((d, r, path))
                 if d.tag in ('DW_TAG_namespace', 'DW_TAG_class_type', 'DW_TAG_structure_type',
@@ -3989,6 +4010,10 @@ class Binary:
         self.dw.source_dirs = list(getattr(args, 'source_dir', None) or [])
         self.syms = Symbols(self.elf, self.dwarf_elf)
         self.frames = Frames(self.elf, self.dwarf_elf)
+        if self.frames.error or not self.frames.fdes:
+            self.notes.append('WARNING: no call-frame information could be read' +
+                              (f' ({self.frames.error})' if self.frames.error else '') +
+                              ': stack offsets and frame sizes may be wrong')
         self.md = make_disassembler(self.elf)
         self.md.detail = True
         self.build_id = build_id(self.elf)
@@ -4139,8 +4164,7 @@ class Binary:
                 if chain and args.no_inlined:
                     continue
                 if chain and not args.all:
-                    fidx = self.dw.attr_via_origin(chain[-1], 'DW_AT_decl_file')
-                    if fidx is not None and is_system(self.dw.file_name(chain[-1].cu, fidx)):
+                    if is_system(self.dw.decl_file(chain[-1])):
                         continue
                 try:
                     inl = self.dw.name(chain[-1]) if chain else None
@@ -4260,15 +4284,21 @@ class Binary:
         nfun = len(funcs)
         src_vars = [v for F in funcs for v in F['vars'] if not v.get('tmp')]
         located = [v for v in src_vars if v['segs']]
-        low_g = re.search(r'(?<!\S)-g(?:1|mlt|line-tables-only|line-directives-only)\b', flags)
+        low = sorted({t for t in (debug_level_flag(p) for p in prods) if t})
+        low_g = ', '.join(low)
+        fix = ('Rebuild with ' + ' / '.join(sorted({full_debug_flag(t) for t in low})) + ' instead of ' + low_g
+               if low else 'Rebuild with -g (level 2)')
+        lto = ' With -flto, change it on the link line too: the link step decides the debug info of the optimised ' \
+              'code.' if '-flto' in flags or 'GNU GIMPLE' in flags else ''
         if nfun and not src_vars:
             out.append('WARNING: the debug info has no variable information' +
-                       (f' (built with {low_g.group(0)})' if low_g else ' (e.g. built with -g1 or -gline-tables-only)') +
+                       (f' (built with {low_g})' if low else ' (e.g. built with -g1, -ggdb1 or -gline-tables-only)') +
                        ': only compiler temporaries (stack slots without a source variable) can be shown, so most '
-                       'spills and reloads are invisible. Rebuild with -g, or -g2 (-g does not change the generated '
-                       'code; keep it out of the shipped binary with objcopy --only-keep-debug or -gsplit-dwarf).')
-        elif low_g:
-            out.append(f'WARNING: some code was built with {low_g.group(0)}: functions from it show no variables.')
+                       f'spills and reloads are invisible. {fix}: the generated code stays the same (-g levels do not '
+                       'change code generation), and the debug info can stay out of the shipped binary '
+                       f'(objcopy --only-keep-debug, or -gsplit-dwarf).{lto}')
+        elif low:
+            out.append(f'WARNING: some code was built with {low_g}: functions from it show no variables. {fix}.{lto}')
         elif '-fno-var-tracking' in flags:
             out.append('some code was built with -fno-var-tracking: most variables have no location after the first '
                        'instructions of their scope and are shown as GONE; rebuild without it for full results')
@@ -5907,6 +5937,27 @@ EPILOG = """examples:
 for LLMs and agents: prefer --md (ranked findings with source lines and asm context, compact) or
 --json (full model). Both are plain text without colours; --max-findings, --context, --max-functions
 and --md-asm-limit bound the size. Exit codes: 0 ok, 1 check failed, 2 no usable debug info / bad input."""
+
+
+def debug_level_flag(producer):
+    """The option that left this compilation with line-tables-only debug info (level 1), or None. The last
+    -g option on the command line decides the level: `-g -ggdb1` is level 1, `-ggdb1 -g` is level 2."""
+    level, flag = None, None
+    for t in producer.split():
+        m = re.fullmatch(r'-g(?:gdb|dwarf|vms|xcoff\+?|stabs\+?)?([0-3])?', t)
+        if m:
+            level, flag = (int(m.group(1)) if m.group(1) else 2), t
+        elif re.fullmatch(r'-gdwarf-[2-5]', t) and level is None:
+            level, flag = 2, t
+        elif t in ('-gline-tables-only', '-gmlt', '-gline-directives-only'):
+            level, flag = 1, t
+    return flag if level == 1 else None
+
+
+def full_debug_flag(flag):
+    """The level-2 spelling of a level-1 debug option: -ggdb1 -> -ggdb, -g1 -> -g."""
+    m = re.fullmatch(r'(-g(?:gdb|dwarf|vms|xcoff\+?|stabs\+?)?)1', flag)
+    return m.group(1) if m else '-g'
 
 
 _SAFE_FLAG = re.compile(r'^-(?:O\S*|g\S*|std=\S+|march=\S+|mtune=\S+|m(?:no-)?[a-z0-9.-]+|f(?:no-)?[a-z0-9-]+'

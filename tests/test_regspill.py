@@ -533,3 +533,41 @@ def test_doctor_is_safe_to_share(dbg_builds):
     assert 'split DWARF: 1 units loaded' in out and 'f1:' in out and 'source vars' in out
     g1 = run(dbg_builds['g1'], '--doctor', '--no-mca').stdout
     assert 'WARNING: the debug info has no variable information (built with -g1)' in g1
+
+
+def test_ggdb1_lto_names_the_flag(tmp_path):
+    """The user's work setup: GCC, -ggdb1 -gz=zlib -flto, debug info in a separate file via debuglink."""
+    src = os.path.join(ROOT, 'examples', 'sample.cpp')
+    flags = ['-O3', '-march=x86-64-v3', '-flto', '-fuse-linker-plugin', '-gz=zlib']
+    texts = {}
+    for lvl in ('-ggdb1', '-ggdb'):
+        d = tmp_path / lvl.strip('-')
+        d.mkdir()
+        exe = str(d / 'app')
+        subprocess.run(['g++', *flags, lvl, src, '-o', exe], check=True)
+        subprocess.run(['objcopy', '--only-keep-debug', exe, exe + '.debug'], check=True)
+        subprocess.run(['objcopy', '--strip-debug', '--add-gnu-debuglink=' + exe + '.debug', exe], check=True,
+                       cwd=str(d))
+        subprocess.run(['objcopy', '-O', 'binary', '-j', '.text', exe, exe + '.text'], check=True)
+        texts[lvl] = open(exe + '.text', 'rb').read()
+        r = run(exe, '--no-mca', '--md', '-')
+        if lvl == '-ggdb1':
+            assert 'no variable information (built with -ggdb1)' in r.stderr
+            assert 'Rebuild with -ggdb instead of -ggdb1' in r.stderr and 'link line' in r.stderr
+        else:
+            assert 'WARNING' not in r.stderr
+    assert texts['-ggdb1'] == texts['-ggdb'], 'the debug level must not change the code'
+
+
+def test_zstd_in_binary_equals_zlib(tmp_path):
+    """zstd-compressed debug sections inside the binary must give the same results (frames included)."""
+    src = os.path.join(ROOT, 'examples', 'workload.cpp')
+    docs = {}
+    for z in ('zlib', 'zstd'):
+        exe = str(tmp_path / z)
+        r = subprocess.run(['g++', '-O3', '-g', f'-gz={z}', src, '-o', exe], capture_output=True, text=True)
+        if r.returncode:
+            pytest.skip(f'g++ cannot -gz={z} here')
+        docs[z] = _summary(model(exe, '--no-mca'))
+        assert 'call-frame' not in run(exe, '--no-mca', '--md', '-').stderr
+    assert docs['zlib'] == docs['zstd']

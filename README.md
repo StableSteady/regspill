@@ -122,10 +122,25 @@ descriptors and streaming stores (build line at the top of the file).
   in the compile directory recorded in the binary or next to the binary/debug file, or pass
   `--dwo-dir DIR`; a `.dwp` package is used when it sits next to the binary as `BINARY.dwp`, or pass
   `--dwp FILE`. Results are the same as with plain `-g`.
-- `-g1` / `-gline-tables-only` have no variable information: only compiler temporaries can be
+- `-g1` / `-ggdb1` / `-gline-tables-only` have no variable information: only compiler temporaries can be
   shown, and regspill says so in a WARNING. Rebuild with `-g`: it does not change the generated
   code, and the debug info can stay out of the shipped binary (`objcopy --only-keep-debug`, or
   split DWARF).
+
+Smallest debug info that still shows variables (GCC 13, LTO; measured on `examples/`, code
+byte-identical in every case):
+
+| flags | debug size | variables |
+|---|---|---|
+| `-ggdb1` | 23% | none |
+| `-ggdb` | 100% | all |
+| `-ggdb -gno-variable-location-views -gno-column-info` | 88% | all regspill uses |
+| same, `-gz=zlib` | 29% | same |
+| `-ggdb` on chosen files only (link line must have `-ggdb` too with `-flto`) | about half | about 90% for those files |
+
+With `-flto`, the link line's `-g` level decides: `-ggdb` on a file is lost if the link has `-ggdb1`.
+Debug info never changes the code, so a separate analysis build with `-ggdb` and otherwise identical
+flags analyses exactly the shipped code (compare `objcopy -O binary -j .text` output to confirm).
 
 If results look incomplete, run `./regspill.py BINARY --doctor`. It reports the debug-info format,
 split-DWARF state, `-g` level, how many variables have locations, and a sample analysis of the

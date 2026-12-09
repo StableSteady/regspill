@@ -147,7 +147,7 @@ names, paths or source, so a user can paste it from a machine you cannot see.
 
 | symptom | fix |
 |---|---|
-| WARNING: no variable information | built with `-g1`/`-gline-tables-only`: rebuild with `-g` (same code); until then only temporaries show |
+| WARNING: no variable information | built with `-g1`/`-ggdb1`/`-gline-tables-only`: rebuild with `-g`/`-ggdb` (same code; with `-flto` on the link line too); until then only temporaries show |
 | WARNING: split DWARF ... no .dwo found | `--dwo-dir DIR` where the `.dwo` files are, or `--dwp FILE` (MCP: `dwo_dirs`, `dwp`) |
 | "no DWARF debug info found" | find the `.debug` file: `--debug-file`, `--debug-dir`, or rebuild with `-g` (same flags) |
 | "CRC does not match the debuglink" | the `.debug` file is from another build; get the matching one |
