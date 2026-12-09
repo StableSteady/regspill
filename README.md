@@ -64,11 +64,22 @@ g++ -O3 -g app.cpp -o app                              # or keep debug info in a
 claude mcp add regspill -- python3 $PWD/regspill_mcp.py   # let an agent query it (docs/LLM.md)
 ```
 
-In the page, pick lanes with the **variables** box (`acc mask` = any of those words, `@foo` = inlined
-from `foo`, `:42` = declared on line 42; `/` focuses it). A search also finds optimized-out variables
-and temporaries, and says which other functions have a match. ☆ on a lane or in the **Variables** tab
-pins a name: shown first in every function, kept for next visit (`--var NAME` pins it from the
-command line too). × hides a lane. The **find function** box narrows the function list.
+In the page the timeline starts empty. The **Variables** tab lists every variable; **+** adds one
+(× on a lane removes it), or filter and **add all shown**. Filters: where it lives (GPR, SIMD, mask,
+stack, spilled/reloaded, computed, memory, optimized out), what it is (parameters, locals, inlined,
+SIMD types, arrays and their elements, compiler temporaries) and a search (`acc mask` = any of the
+words, `@foo` = inlined from `foo`, `:42` = declared on line 42; `/` focuses it). Arrays such as
+`__m256i acc[4]` or `std::array<__m256, N>` also get one row per element (`acc[0]`...), each in its own
+register or stack slot. Variables stay on the timeline when you switch function; `--var NAME` puts
+them there from the command line. The **find function** box narrows the function list.
+
+GCC sometimes describes an array as living in its stack slot for the whole function while a loop
+really works on register copies of its elements. When no instruction of a loop touches the slot,
+regspill says "stack slot untouched in loop L0" and hatches the stack bar inside that loop.
+
+Code in a lambda run by `std::thread`, `std::function` or a library algorithm is compiled into a
+library function; it is listed as `lambda in main at app.cpp:21 [run by ...]`. `-f NAME` also matches
+functions that contain an inlined copy of `NAME`.
 
 Binaries built elsewhere: `--substitute-path /build/src=/home/me/src` or `--source-dir DIR` so
 source lines and `// regspill:` rules are found.

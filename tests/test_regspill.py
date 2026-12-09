@@ -5,6 +5,7 @@ Needs g++ and objcopy; llvm-mca tests are skipped when it is missing.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -169,10 +170,105 @@ def test_html(builds, tmp_path):
     run(builds['wl'], '--no-mca', '--html', out)
     html = open(out, encoding='utf-8').read()
     assert 'const DATA = ' in html and 'Copy for LLM' in html
-    for ui in ('id="vq"', 'id="fq"', 'function panelVars', 'data-pin', 'data-hide'):
+    for ui in ('id="fq"', 'function panelVars', 'data-chip="${g}:${id}"', 'data-add=', 'data-rm=', "['simd', 'SIMD'"):
         assert ui in html
+    assert '"pins":[]' in html                     # the timeline starts empty
     run(builds['wl'], '--no-mca', '--var', 'n', '--html', out)
     assert '"pins":["n"]' in open(out, encoding='utf-8').read()
+
+
+SIMD_ARRAYS = r'''
+#include <immintrin.h>
+#include <array>
+__attribute__((noinline)) void acc4(const __m256i* p, int n, __m256i* out) {
+    __m256i acc[4] = {};
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < 4; ++j)
+            acc[j] = _mm256_add_epi64(acc[j], _mm256_xor_si256(p[i * 4 + j], acc[(j + 1) & 3]));
+    for (int j = 0; j < 4; ++j) out[j] = acc[j];
+}
+__attribute__((noinline)) void acc20(const __m256i* p, int n, __m256i* out) {
+    std::array<__m256i, 20> a{};
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < 20; ++j)
+            a[j] = _mm256_add_epi64(_mm256_mul_epu32(a[j], p[i]), a[(j + 7) % 20]);
+    for (int j = 0; j < 20; ++j) out[j] = a[j];
+}
+__attribute__((noinline)) float mixed(const float* x, int n) {
+    __m128 s[2] = {_mm_setzero_ps(), _mm_setzero_ps()};
+    long cnt = 0;
+    for (int i = 0; i + 8 <= n; i += 8) {
+        __m128 a = _mm_loadu_ps(x + i), b = _mm_loadu_ps(x + i + 4);
+        s[0] = _mm_add_ps(s[0], a); s[1] = _mm_add_ps(s[1], b);
+        cnt += _mm_movemask_ps(_mm_cmpgt_ps(a, b));
+    }
+    __m128 t = _mm_add_ps(s[0], s[1]);
+    return _mm_cvtss_f32(t) + (float)cnt;
+}
+int main() { alignas(32) __m256i buf[80] = {}, out[20]; float f[64] = {};
+             acc4(buf, 4, out); acc20(buf, 4, out); return (int)mixed(f, 64); }
+'''
+
+
+def test_simd_arrays(tmp_path):
+    src = tmp_path / 'sa.cpp'
+    src.write_text(SIMD_ARRAYS)
+    exe = str(tmp_path / 'sa')
+    subprocess.run(['g++', '-std=c++20', '-O3', '-march=x86-64-v3', '-ggdb', '-Wno-ignored-attributes', str(src), '-o', exe],
+                   check=True)
+    doc = model(exe, '--no-mca')
+    fn = {f['name'].split('(')[0]: {v['name']: v for v in f['variables']} for f in doc['binaries'][0]['functions']}
+    s = fn['mixed']['s']
+    assert s['array'] == {'count': 2, 'element_bytes': 16, 'element_type': '__m128'}
+    regs = [[p['where'] for p in loc['pieces']] for loc in s['locations'] if loc.get('pieces') and loc['kind'] == 'reg']
+    assert any(len(r) == 2 and all(re.fullmatch(r'xmm\d+', x) for x in r) for r in regs), regs
+    acc = fn['acc4']['acc']
+    assert acc['array']['count'] == 4 and acc['array']['element_type'] == '__m256i'
+    # GCC's location says "stack" for the whole function, but the loop keeps acc in ymm registers
+    assert acc['status'] == 'STACK' and acc.get('stack_slot_untouched_in_loops')
+    a = fn['acc20']['a']                         # 20 vectors > 16 ymm registers: really in memory in the loop
+    assert a['array'] == {'count': 20, 'element_bytes': 32, 'element_type': '__m256i'}
+    assert not a.get('stack_slot_untouched_in_loops')
+    txt = run(exe, '--no-mca', '-f', 'acc4').stdout
+    assert '[4 x __m256i]' in txt and 'stack slot untouched in loop L0' in txt
+
+
+THREAD_LAMBDA = r'''
+#include <thread>
+#include <atomic>
+extern int ext(int);
+std::atomic<long> sink;
+static inline long mix(long acc, int k) { long t = acc ^ k; for (int r = 0; r < k; ++r) t += ext(r); return t; }
+__attribute__((noinline)) long hotPath(const long* p, int n) { long acc = 0; for (int i = 0; i < n; ++i) acc = mix(acc + p[i], ext(i)); return acc; }
+int main(int argc, char**) {
+    long buf[64] = {1, 2, 3};
+    std::thread th([&] {
+        long total = 0;
+        for (int rep = 0; rep < argc * 1000; ++rep) total += hotPath(buf, 64) * ext(rep);
+        sink = total;
+    });
+    th.join();
+    return (int)sink.load();
+}
+'''
+
+
+@pytest.mark.parametrize('lto', [False, True])
+def test_thread_lambda_is_listed(tmp_path, lto):
+    (tmp_path / 'a.cpp').write_text(THREAD_LAMBDA)
+    (tmp_path / 'b.cpp').write_text('int ext(int x) { return x * 7 + 1; }\n')
+    exe = str(tmp_path / 'tl')
+    subprocess.run(['g++', '-std=c++20', '-O3', '-ggdb', '-pthread', *(['-flto'] if lto else []),
+                    str(tmp_path / 'a.cpp'), str(tmp_path / 'b.cpp'), '-o', exe], check=True)
+    listing = run(exe, '--list').stdout
+    assert re.search(r'lambda in main\S* at a\.cpp:10 \[run by std::thread::_State_impl::_M_run\(\)\]', listing), listing
+    doc = model(exe, '--no-mca', '-f', 'lambda')
+    F = doc['binaries'][0]['functions'][0]
+    assert F['line'] == 10 and F['file'].endswith('a.cpp')
+    names = {v['name'] for v in F['variables']}
+    assert {'total', 'rep'} <= names and '__fn' not in names        # library internals stay hidden
+    txt = run(exe, '--no-mca', '-f', 'mix').stdout                   # -f also finds inlined copies
+    assert 'contains an inlined copy of mix (matched -f)' in txt
 
 
 def _rpc(proc, mid, method, params=None):

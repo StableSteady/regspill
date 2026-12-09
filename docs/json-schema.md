@@ -37,9 +37,14 @@ relative to the CFA (the caller's stack pointer before the call; locals are nega
 
 **Variable**: `name`, `kind` ("param" | "local" | "temporary"), `inlined_from`, `decl_line`, `size`,
 `vector` (SIMD types only, e.g. `"__m256 = 8 x float"`; their registers are named `ymm`/`zmm` by size),
+`array` (arrays and `std::array` only: {`count`, `element_bytes`, `element_type`}),
+`stack_slot_untouched_in_loops` [loop ids] (located on the stack, but no instruction of these call-free
+loops reads or writes the slot: unused there, or worked on in registers the debug info does not name),
 `status` ("REG" | "SPILL" | "STACK" | "VALUE" | "MEM" | "GONE"), `breakdown_pct` {kind: %},
 `locations` [{`from`, `to`, `kind` ("reg" | "stack" | "value" | "mem"), `where` (e.g. `rbx`,
-`[rsp+0x1c]`), `dwarf` (the debug info's own description), `cfa_ranges` [[cfa, size]]}],
+`[rsp+0x1c]`), `dwarf` (the debug info's own description), `cfa_ranges` [[cfa, size]], `pieces`
+(variables split by the compiler, e.g. an array in several registers: [{`kind`, `where`, `bytes`}] in
+byte order)}],
 `register_copies` [{`from`, `to`, `registers`, `how` ("load" = reloaded, "store" = still in the
 register it was stored from), `at`}].
 

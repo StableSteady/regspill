@@ -142,7 +142,7 @@ KIND_ORDER = [REG, STACK, MEM, VALUE, GONE]
 
 # A decoded location: kind, human description, and highlightable targets:
 #   ('reg', dwarf_regno) | ('fb', offset_from_frame_base) | ('mem', base_regno, offset)
-Loc = namedtuple('Loc', 'kind desc targets')
+Loc = namedtuple('Loc', 'kind desc targets pieces', defaults=(None,))   # pieces: [(kind, where, bytes)]
 
 # --------------------------------------------------------------------------
 # Terminal colours
@@ -246,12 +246,16 @@ class Classifier:
 
         # Composite: the variable is split into pieces (structs, 128-bit ints, ...)
         if 'DW_OP_piece' in names or 'DW_OP_bit_piece' in names:
-            parts, kinds, targets, cur = [], [], [], []
+            parts, kinds, targets, cur, pieces = [], [], [], [], []
             for o in ops:
                 if o.op_name in ('DW_OP_piece', 'DW_OP_bit_piece'):
                     loc = self.classify(cur) if cur else Loc(GONE, 'gone', [])
                     unit = 'bit' if o.op_name == 'DW_OP_bit_piece' else 'B'
                     desc = vec_reg(loc.desc, o.args[0]) if loc.kind == REG and unit == 'B' else loc.desc
+                    if pieces is not None and unit == 'B':
+                        pieces.append((loc.kind, desc, o.args[0]))
+                    else:
+                        pieces = None
                     parts.append(f'{desc}:{o.args[0]}{unit}')
                     kinds.append(loc.kind)
                     targets += loc.targets
@@ -270,7 +274,7 @@ class Classifier:
                 summary = '{' + ', '.join(parts) + '}'
             for k in (STACK, REG, MEM, VALUE, GONE):  # worst-case-first: any stack piece -> stack
                 if k in kinds:
-                    return Loc(k, summary, targets)
+                    return Loc(k, summary, targets, pieces or None)
 
         first, fn = ops[0], ops[0].op_name
         if fn == 'DW_OP_regx' or (fn.startswith('DW_OP_reg') and fn[9:].isdigit()):
@@ -721,7 +725,7 @@ class Dwarf:
         """Full path of the file a DIE was declared in, following abstract_origin/specification. The file
         number belongs to the unit of the DIE that carries it: with LTO, concrete functions live in link-time
         units while their declarations stay in compile-time units with other file tables."""
-        d, seen = die, 0
+        d, seen, last = die, 0, die
         while d is not None and seen < 8:
             if 'DW_AT_decl_file' in d.attributes:
                 return self.file_name(d.cu, d.attributes['DW_AT_decl_file'].value)
@@ -730,7 +734,12 @@ class Dwarf:
                 if k in d.attributes:
                     nxt = d.get_DIE_from_attribute(k)
                     break
-            d, seen = nxt, seen + 1
+            last, d, seen = d, nxt, seen + 1
+        # GCC gives a lambda's operator() no file; the closure type it is a member of has one
+        par = last.get_parent() if last is not None else None
+        if par is not None and par.tag in ('DW_TAG_structure_type', 'DW_TAG_class_type') and \
+                'DW_AT_decl_file' in par.attributes:
+            return self.file_name(par.cu, par.attributes['DW_AT_decl_file'].value)
         return None
 
     def name(self, die):
@@ -1188,6 +1197,74 @@ def vector_type(die):
     return None
 
 
+def _peel(t):
+    while t is not None and t.tag in ('DW_TAG_typedef', 'DW_TAG_const_type', 'DW_TAG_volatile_type') \
+            and 'DW_AT_type' in t.attributes:
+        t = t.get_DIE_from_attribute('DW_AT_type')
+    return t
+
+
+def array_shape(die):
+    """For an array variable (T x[N], std::array<T, N>): (N, element bytes, element type name, element is a
+    SIMD vector); else None. Multi-dimensional arrays count all elements."""
+    try:
+        t = _type_of(die)
+        if t is None:
+            return None
+        for _ in range(12):
+            if t.tag == 'DW_TAG_typedef' and 'DW_AT_type' in t.attributes:
+                t = t.get_DIE_from_attribute('DW_AT_type')
+            elif t.tag in ('DW_TAG_const_type', 'DW_TAG_volatile_type') and 'DW_AT_type' in t.attributes:
+                t = t.get_DIE_from_attribute('DW_AT_type')
+            else:
+                break
+        if t.tag in ('DW_TAG_structure_type', 'DW_TAG_class_type'):     # std::array: one member, _M_elems
+            mem = [c for c in t.iter_children() if c.tag == 'DW_TAG_member']
+            if len(mem) != 1 or 'DW_AT_type' not in mem[0].attributes:
+                return None
+            t = _peel(mem[0].get_DIE_from_attribute('DW_AT_type'))
+        if t is None or t.tag != 'DW_TAG_array_type' or 'DW_AT_GNU_vector' in t.attributes:
+            return None
+        n = 1
+        for sub in t.iter_children():
+            if sub.tag == 'DW_TAG_subrange_type':
+                a = sub.attributes
+                c = a['DW_AT_count'].value if 'DW_AT_count' in a else \
+                    (a['DW_AT_upper_bound'].value + 1 if 'DW_AT_upper_bound' in a else None)
+                if not isinstance(c, int):
+                    return None
+                n *= c
+        e = t.get_DIE_from_attribute('DW_AT_type')
+        ename = None
+        while e is not None and e.tag in ('DW_TAG_typedef', 'DW_TAG_const_type', 'DW_TAG_volatile_type'):
+            if ename is None and e.tag == 'DW_TAG_typedef' and 'DW_AT_name' in e.attributes:
+                ename = e.attributes['DW_AT_name'].value.decode(errors='replace')
+            e = e.get_DIE_from_attribute('DW_AT_type') if 'DW_AT_type' in e.attributes else None
+        if e is None:
+            return None
+        isvec = e.tag == 'DW_TAG_array_type' and 'DW_AT_GNU_vector' in e.attributes
+        esz = e.attributes['DW_AT_byte_size'].value if 'DW_AT_byte_size' in e.attributes else None
+        if esz is None and isvec:
+            base = _peel(e.get_DIE_from_attribute('DW_AT_type'))
+            lanes = 0
+            for sub in e.iter_children():
+                if sub.tag == 'DW_TAG_subrange_type':
+                    a = sub.attributes
+                    lanes = a['DW_AT_count'].value if 'DW_AT_count' in a else a.get('DW_AT_upper_bound').value + 1
+            esz = lanes * base.attributes['DW_AT_byte_size'].value
+        if ename is None and isvec:
+            base = _peel(e.get_DIE_from_attribute('DW_AT_type'))
+            bn = base.attributes['DW_AT_name'].value.decode(errors='replace') if 'DW_AT_name' in base.attributes else '?'
+            lanes = esz // max(1, base.attributes.get('DW_AT_byte_size').value if 'DW_AT_byte_size' in base.attributes else 1)
+            ename = _VEC_TYPE_NAMES.get((re.sub(r'^(?:unsigned |signed )?(long long|float|double)(?: int)?$', r'\1', bn), lanes),
+                                        f'{bn} x {lanes}')
+        if ename is None:
+            ename = e.attributes['DW_AT_name'].value.decode(errors='replace') if 'DW_AT_name' in e.attributes else '?'
+        return (n, esz, ename, isvec) if n >= 2 and esz else None
+    except Exception:
+        return None
+
+
 def vec_reg(name, size):
     """DWARF names only xmm registers; a 32/64-byte vector in one is really in ymm/zmm."""
     m = re.fullmatch(r'xmm(\d+)', name or '')
@@ -1319,6 +1396,51 @@ def is_system(path):
     return bool(path) and path.startswith(SYSTEM_PREFIXES)
 
 
+def user_inline(dw, fdie):
+    """The outermost inlined call of non-system code inside a (system) function, or None."""
+    todo = [fdie]
+    while todo:
+        nxt = []
+        for d in todo:
+            for c in d.iter_children():
+                if c.tag == 'DW_TAG_inlined_subroutine':
+                    p = dw.decl_file(c)
+                    if p and not is_system(p):
+                        return c
+                    nxt.append(c)
+                elif c.tag == 'DW_TAG_lexical_block':
+                    nxt.append(c)
+        todo = nxt
+    return None
+
+
+def inlined_names(dw, fdie):
+    """Names of all functions inlined anywhere into fdie."""
+    out, todo = set(), [fdie]
+    while todo:
+        d = todo.pop()
+        for c in d.iter_children():
+            if c.tag == 'DW_TAG_inlined_subroutine':
+                out.add(dw.name(c))
+                todo.append(c)
+            elif c.tag == 'DW_TAG_lexical_block':
+                todo.append(c)
+    return out
+
+
+def strip_templates(name):
+    """std::thread::_State_impl<...>::_M_run() -> std::thread::_State_impl::_M_run()"""
+    out, depth = [], 0
+    for ch in name:
+        if ch == '<':
+            depth += 1
+        elif ch == '>' and depth:
+            depth -= 1
+        elif not depth:
+            out.append(ch)
+    return ''.join(out)
+
+
 def collect_functions(dw, include_system):
     funcs = []
     for cu in dw.iter_CUs():
@@ -1332,6 +1454,12 @@ def collect_functions(dw, include_system):
                         path = dw.decl_file(d)
                         if include_system or not is_system(path):
                             funcs.append((d, r, path))
+                        else:
+                            # library code that runs your code: std::thread/std::function/algorithm bodies with
+                            # a lambda or functor of yours inlined. Kept, under your code's file.
+                            u = user_inline(dw, d)
+                            if u is not None:
+                                funcs.append((d, r, dw.decl_file(u)))
                 if d.tag in ('DW_TAG_namespace', 'DW_TAG_class_type', 'DW_TAG_structure_type',
                              'DW_TAG_union_type'):
                     stack.extend(d.iter_children())
@@ -3068,10 +3196,10 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
                 continue
             cr = cfa_ranges(loc, k, v.size) if loc.kind in (STACK, MEM) else []
             if loc.kind == MEM and cr:
-                loc = Loc(STACK, loc.desc.replace('memory', 'stack'), loc.targets)   # pointer that is really sp/fp-based
+                loc = Loc(STACK, loc.desc.replace('memory', 'stack'), loc.targets, loc.pieces)   # pointer that is really sp/fp-based
             elif loc.kind == STACK and not cr and loc.targets and all(t[0] == 'mem' for t in loc.targets):
                 # rbp/x29 used as an ordinary register (no frame pointer): memory through a pointer, not the stack
-                loc = Loc(MEM, loc.desc.replace('stack', 'memory'), loc.targets)
+                loc = Loc(MEM, loc.desc.replace('stack', 'memory'), loc.targets, loc.pieces)
             slots = [sm.fmt(c) for c, _ in cr]
             regs = [regnames.get(t[1], f'reg{t[1]}') for t in loc.targets if t[0] == 'reg']
             if getattr(v, 'vector', None) and len(regs) == 1:
@@ -3088,7 +3216,8 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
                 label = loc.desc
             cur = {'r0': ri, 'r1': ri, 'k': loc.kind, 'lab': label, 'd': loc.desc,
                    'hl': sorted({a for r in regs for a in reg_aliases(machine, r)}),
-                   'sl': slots, 'cr': cr, '_e': ei, '_blk': blk, '_k': k, '_k0': k, '_loc': loc}
+                   'sl': slots, 'cr': cr, '_e': ei, '_blk': blk, '_k': k, '_k0': k, '_loc': loc,
+                   **({'pc': [[pk, pd, pn] for pk, pd, pn in loc.pieces]} if loc.pieces else {})}
             segs.append(cur)
             for c, sz in cr:
                 if is_local_slot(c):
@@ -3122,8 +3251,10 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
                     events.append({'v': vi, 'k': 'load', '_i': k, '_w': any(h[2] for h in hh if h[1])})
         pct = v.percentages()
         vt = getattr(v, 'vector', None)
+        ash = array_shape(v.die) if getattr(v, 'die', None) is not None else None
         out_vars.append({'n': v.name, 'inl': v.inlined_from, 'p': v.is_param, 'line': v.line, 'sz': v.size,
                          **({'vec': f'{vt[0] + " = " if vt[0] else ""}{vt[1]} x {vt[2]}'} if vt else {}),
+                         **({'arr': list(ash)} if ash and v.size in (None, ash[0] * ash[1]) else {}),
                          'st': v.status, 'bd': {kk: round(p, 1) for kk, p in pct.items()}, 'segs': segs,
                          '_die': getattr(v, 'die', None)})
 
@@ -3297,10 +3428,24 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
                       'calls': calls, 'align': objs[hdr_k].address % 64,
                       'lines64': (lo_addr + nbytes - 1) // 64 - lo_addr // 64 + 1,
                       '_ks': ks, '_hk': hdr_k})
+        loops[-1]['rows'] = sorted(insns[k][0] for k in ks)
         if x86:
             sv = loop_simd(objs, memops, ks, hdr_k)
             if sv:
                 loops[-1]['simd'] = sv
+    # A stack home that no instruction of a call-free loop reads or writes: inside that loop the variable is
+    # either unused or worked on in registers the debug info does not describe (GCC keeps an addressable
+    # array's DWARF location on its stack copy while the loop runs on ymm copies of the elements).
+    for v in out_vars:
+        if v.get('tmp'):
+            continue
+        for L in loops:
+            if L['calls']:
+                continue
+            hr = L['hdr_row']
+            seg = next((sg for sg in v['segs'] if sg['k'] == STACK and sg['cr'] and sg['r0'] <= hr <= sg['r1']), None)
+            if seg is not None and not any(hits(k, seg['cr']) for k in L['_ks']):
+                v.setdefault('idle', []).append(L['id'])
     if x86:
         # who owns the vector-sized stack slots each loop touches: spills/temporaries (register pressure) vs a
         # source array of vectors that stays in memory
@@ -4074,11 +4219,37 @@ class Binary:
         if key in cache:
             return cache[key]
         funcs = collect_functions(self.dw, include_system)
-        dem = demangle([self.dw.linkage_name(d) for d, _, _ in funcs])
+        def lname(d, r):
+            ln = self.dw.linkage_name(d)
+            if not ln and r is not None:           # GCC omits it for some template members: use the symbol
+                sym = self.syms.name_at(r[0][0])
+                if sym and sym.startswith('_Z'):
+                    ln = sym.split('.')[0]
+            return ln
+        runs = {}
+        for d, r, p in funcs:
+            if is_system(self.dw.decl_file(d)) and not include_system:
+                u = user_inline(self.dw, d)
+                if u is not None:
+                    runs[d.offset] = u
+        lns = {d.offset: lname(d, r) for d, r, _ in funcs}
+        dem = demangle(list(lns.values()) + [self.dw.linkage_name(u) for u in runs.values()])
         out = []
         for fdie, franges, fpath in sorted(funcs, key=lambda t: t[1][0][0]):
-            ln = self.dw.linkage_name(fdie)
+            ln = lns[fdie.offset]
             fname = dem(ln) if ln else self.dw.name(fdie)
+            u = runs.get(fdie.offset)
+            if u is not None:
+                uln = self.dw.linkage_name(u)
+                un = dem(uln) if uln else self.dw.name(u)
+                if un in ('operator()', '(unnamed)'):
+                    un = self.lambda_name(u) or un
+                ul = self.dw.attr_via_origin(u, 'DW_AT_decl_line')
+                if ul is None and 'DW_AT_abstract_origin' in u.attributes:
+                    cl = u.get_DIE_from_attribute('DW_AT_abstract_origin').get_parent()
+                    ul = cl.attributes['DW_AT_decl_line'].value if 'DW_AT_decl_line' in cl.attributes else None
+                self.__dict__.setdefault('_run_line', {})[fdie.offset] = ul
+                fname = f'{un} [run by {strip_templates(fname)}]'
             sym = self.syms.name_at(franges[0][0])
             base_n = ln or self.dw.name(fdie)
             if sym and base_n and sym != base_n and sym.startswith(base_n + '.'):
@@ -4086,6 +4257,30 @@ class Binary:
             out.append((fname, ln, fdie, franges, fpath))
         cache[key] = out
         return out
+
+    def lambda_name(self, die):
+        """'lambda in main(int, char**) at app.cpp:21' for (an inlined call of) a lambda's operator()."""
+        a = die
+        for _ in range(4):
+            if 'DW_AT_abstract_origin' in a.attributes:
+                a = a.get_DIE_from_attribute('DW_AT_abstract_origin')
+            elif 'DW_AT_specification' in a.attributes:
+                a = a.get_DIE_from_attribute('DW_AT_specification')
+            else:
+                break
+        cl = a.get_parent()
+        if cl is None or cl.tag not in ('DW_TAG_structure_type', 'DW_TAG_class_type') or 'DW_AT_name' in cl.attributes:
+            return None
+        outer, d = None, cl.get_parent()
+        while d is not None and d.tag != 'DW_TAG_compile_unit':
+            if d.tag == 'DW_TAG_subprogram':
+                ln = self.dw.linkage_name(d)
+                outer = (demangle([ln])(ln) if ln else None) or self.dw.name(d)
+                break
+            d = d.get_parent()
+        f = self.dw.decl_file(cl)
+        line = cl.attributes['DW_AT_decl_line'].value if 'DW_AT_decl_line' in cl.attributes else None
+        return 'lambda' + (f' in {outer}' if outer else '') + (f' at {os.path.basename(f)}:{line}' if f and line else '')
 
     def binary_avx(self):
         """True if any compilation unit was built for AVX (from DW_AT_producer flags)."""
@@ -4156,8 +4351,12 @@ class Binary:
             if only is not None:
                 if fname not in only:
                     continue
-            elif args.func and not any(s in fname for s in args.func):
-                continue
+            via = None
+            if only is None and args.func and not any(s in fname for s in args.func):
+                hit = sorted(n for n in inlined_names(self.dw, fdie) if any(s in strip_templates(n) for s in args.func))
+                if not hit:
+                    continue
+                via = hit
             cls = self.cls_for(fdie)
             vars_ = []
             for vdie, scope, chain in walk_vars(self.dw, fdie, []):
@@ -4168,6 +4367,8 @@ class Binary:
                         continue
                 try:
                     inl = self.dw.name(chain[-1]) if chain else None
+                    if inl == 'operator()':
+                        inl = self.lambda_name(chain[-1]) or inl
                     vi = analyze_var(self.dw, cls, vdie, scope, inl)
                     vi.die = vdie
                     vars_.append(vi)
@@ -4177,6 +4378,10 @@ class Binary:
                 vars_ = [v for v in vars_ if v.name in args.var]
             F = analyze_function(self, fdie, franges, fname, ln, fpath, vars_)
             F['bin'] = os.path.basename(self.path)
+            if via:
+                F['inlines'] = via
+            if fdie.offset in self.__dict__.get('_run_line', {}):
+                F['line'] = self._run_line[fdie.offset]
             F['_vars'] = vars_
             F['_fdie'] = fdie
             out.append(F)
@@ -4431,6 +4636,8 @@ def render_text(B, funcs, args):
             continue
         hot = f'   {F["heat"]["share"]:.1f}% of {F["heat"]["unit"]}' if F.get('heat') else ''
         w(color(F['name'], 'bold') + color(f'   {F["file"]}:{F["line"]}   0x{F["addr"]}, {F["size"]} bytes{hot}', 'dim'))
+        if F.get('inlines'):
+            w(color(f'    contains an inlined copy of {", ".join(F["inlines"])} (matched -f)', 'dim'))
         if F.get('isa'):
             w(color(f'    ISA: {", ".join(F["isa"])}', 'dim'))
         fr = F['frame']
@@ -4453,6 +4660,11 @@ def render_text(B, funcs, args):
             bd = '  '.join(color(f'{k} {p:.0f}%' if p >= 1 else f'{k} <1%', k) for k, p in v['bd'].items())
             cps = [c for c in v.get('cp', []) if c['how'] == 'load']
             extra = color(f'  reloaded into {", ".join(sorted({r for c in cps for r in c["regs"]}))}', REG) if cps else ''
+            if v.get('arr'):
+                extra += color(f'  [{v["arr"][0]} x {v["arr"][2]}]', 'dim')
+            if v.get('idle'):
+                extra += color(f'  stack slot untouched in loop {", ".join("L" + str(i) for i in v["idle"])} '
+                               f'(unused there, or kept in registers the debug info does not name)', 'dim')
             w(f'    {color(f"{v["st"]:<6}", v["st"])} {label:<24} {color(f"{kind}{line}", "dim"):<12}  {bd}{extra}')
             if args.verbose or (v['st'] == 'SPILL' and not args.asm):
                 for s in v['segs']:
@@ -4907,8 +5119,13 @@ def function_json(F):
             'inlined_from': v.get('inl'), 'decl_line': v.get('line'), 'size': v.get('sz'),
             **({'vector': v['vec']} if v.get('vec') else {}),
             'status': v['st'], 'breakdown_pct': v['bd'],
+            **({'array': {'count': v['arr'][0], 'element_bytes': v['arr'][1], 'element_type': v['arr'][2]}}
+               if v.get('arr') else {}),
+            **({'stack_slot_untouched_in_loops': v['idle']} if v.get('idle') else {}),
             'locations': [{'from': '0x' + a(s['r0']), 'to': '0x' + a(s['r1']), 'kind': s['k'], 'where': s['lab'],
-                           'dwarf': s['d'], 'cfa_ranges': s.get('cr', [])} for s in v['segs']],
+                           'dwarf': s['d'], 'cfa_ranges': s.get('cr', []),
+                           **({'pieces': [{'kind': k, 'where': w, 'bytes': n} for k, w, n in s['pc']]} if s.get('pc') else {})}
+                          for s in v['segs']],
             'register_copies': [{'from': '0x' + a(c['r0']), 'to': '0x' + a(c['r1']), 'registers': c['regs'],
                                  'how': c['how'], 'at': ('0x' + c['from']) if c.get('from') else None}
                                 for c in v.get('cp', [])]})
@@ -5379,9 +5596,19 @@ mark{background:var(--hl);color:inherit;border-radius:2px;padding:0 1px}
 .vh .bd{display:flex;height:4px;border-radius:2px;overflow:hidden;margin-top:4px;background:var(--chip)}
 .vh .bd span{display:block;height:100%}
 .vh.tmp .nm{font-style:italic}
-.vh .nm .pin,.vh .nm .x{float:right;font-weight:400;color:var(--mut);padding:0 2px;cursor:pointer}
-.vh .nm .pin.on{color:var(--loop)}.vh .nm .pin:hover,.vh .nm .x:hover{color:var(--fg)}
-.vh.pinned{box-shadow:inset 0 2px 0 var(--loop)}
+.vh .nm .x{float:right;font-weight:400;color:var(--mut);padding:0 2px;cursor:pointer}.vh .nm .x:hover{color:var(--fg)}
+.vh.el .nm{font-weight:500}
+.bar.idle{opacity:.35;background:repeating-linear-gradient(0deg,var(--k) 0 3px,transparent 3px 6px)!important}
+#panel.vp{overflow:hidden}
+.vctl{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;margin:2px 0 6px}
+.chips{display:flex;flex-wrap:wrap;gap:4px;align-items:center}.chips .gl{color:var(--mut);font-size:11.5px;margin-right:2px}
+.chip{font-size:11.5px;padding:2px 8px;border-radius:12px;border:1px solid var(--line);background:none;color:var(--fg);cursor:pointer}
+.chip.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}.chip .cc{opacity:.6;margin-left:4px}
+#vlist{max-height:calc(min(30vh,270px) - 78px);overflow:auto}
+.add{width:22px;padding:0;border-radius:5px;font-weight:700}.add.on{background:var(--fg);color:var(--bg)}
+tr.elr td:nth-child(2){padding-left:22px}
+.rc{font-size:10.5px;color:var(--mut)}
+.empty button{margin:4px 6px 0 0}
 input.q{font:inherit;font-size:12px;padding:4px 8px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg);width:15em}
 input.q:focus{outline:2px solid var(--loop);outline-offset:-1px}
 .pv{cursor:pointer;color:var(--mut);user-select:none}.pv.on{color:var(--loop)}
@@ -5421,10 +5648,7 @@ input.q:focus{outline:2px solid var(--loop);outline-offset:-1px}
   <select id="fn" aria-label="function"></select>
   <span class="meta" id="meta"></span>
   <span class="nav">stores / reloads <button id="prev" title="previous store or reload (k)">↑</button><button id="next" title="next store or reload (j)">↓</button></span>
-  <input id="vq" class="q" type="search" placeholder="variables: name @inlined :line" aria-label="filter variables" title="Show only variables matching any of these words (press / to focus).&#10;name: part of the variable name&#10;@foo: inlined from a function containing foo&#10;:42: declared on line 42&#10;Pinned variables (★) are always shown.">
   <label class="ck"><input type="checkbox" id="src" checked> source lines</label>
-  <label class="ck"><input type="checkbox" id="tmps" checked> compiler temporaries</label>
-  <label class="ck"><input type="checkbox" id="gone"> optimized-out variables</label>
   <button id="llm" title="Copy a Markdown summary of this function for pasting into an LLM chat">Copy for LLM</button>
   <span class="legend"><span><i style="background:var(--reg)"></i>register</span><span><i style="background:var(--stack)"></i>stack</span><span><i style="background:var(--stack);width:3px;margin-right:2px"></i><i style="background:var(--reg)"></i>reloaded into a register</span><span><i class="value"></i>computed</span><span><i style="background:var(--mem)"></i>memory</span><span><i style="background:var(--loop);width:2px"></i>loop</span><span><i style="background:var(--heat)"></i>heat</span></span>
 </header>
@@ -5445,21 +5669,94 @@ const HZ = {'div':'div','fp-div':'fdiv','atomic':'atomic','fence':'fence','seria
   'pause':'pause','stack-probe':'probe','avx-sse-mix':'avx/sse','stack-protector':'canary','tls':'tls','call':'got call',
   'indirect-call':'indirect','indirect-jump':'ind. jump','heavy-call':'heavy call','jcc-erratum':'JCC 32B','sf-trip':'st→ld',
   'sf-stall':'SF stall','loop-align':'align','large-frame':'big frame'};
-let cur = 0, sel = -1, showSrc = true, showGone = false, showTmp = true, tab = 'findings', VIS = [];
+let cur = 0, sel = -1, showSrc = true, tab = 'vars', VIS = [];
 // big functions (thousands of rows, hundreds of inlined variables): cap lanes and render rows in pages
 const LANE_CAP = 48, ROW_PAGE = 4000;
 let allLanes = false, rowPage = 0;
-// choosing lanes: a filter (header box), pins by variable name (kept across functions and visits), lanes hidden in this function
-let vq = '', pins = [], hidden = new Set(), onlyPins = false;
-try { pins = JSON.parse(localStorage.getItem('regspill.pins') || '[]'); } catch (e) {}
-if (DATA.pins && DATA.pins.length) pins = [...new Set(DATA.pins.concat(pins))];
-const savePins = () => { try { localStorage.setItem('regspill.pins', JSON.stringify(pins)); } catch (e) {} };
-const isPinned = v => pins.includes(v.n);
-function togglePin(name){
-  pins = pins.includes(name) ? pins.filter(x => x !== name) : pins.concat([name]);
-  if (!pins.length) onlyPins = false;
-  savePins();
+// The timeline starts empty: variables are added from the Variables tab (or by clicking one in Findings).
+// Keys are name + inlined-from, so a variable stays on the timeline when you switch to another function.
+let onTL = [], seeded = new Set(), vfil = {where: new Set(), kind: new Set()}, vsearch = '';
+const vkey = v => v.n + '|' + (v.inl || '');
+const onTimeline = v => onTL.includes(vkey(v));
+function addTL(vs){   // arrays keep their elements right after them
+  vs = vs.slice().sort((a, b) => (a.parent ?? a.i) - (b.parent ?? b.i) || (a.el ?? -1) - (b.el ?? -1));
+  for (const v of vs) if (!onTimeline(v)) onTL.push(vkey(v));
 }
+function delTL(vs){ const ks = new Set(vs.map(vkey)); onTL = onTL.filter(k => !ks.has(k)); }
+// register classes from register names (x86 and AArch64 spellings)
+function regClass(r){
+  if (/^[xyz]mm\d+$/.test(r) || /^[vqd]\d+$/.test(r)) return 'simd';
+  if (/^k[0-7]$/.test(r) || /^p\d+$/.test(r)) return 'mask';
+  if (/^(st\d?|mm\d)$/.test(r)) return 'x87';
+  return 'gpr';
+}
+function regsOf(s){
+  if (s.pc) return s.pc.filter(p => p[0] === 'reg').map(p => p[1]);
+  if (s.k !== 'reg') return [];
+  return s.lab.replace(/[{}]/g, '').split(',').map(x => x.trim()).filter(x => /^[a-z]+\d*[a-z]*$/.test(x));
+}
+const vecAliases = r => { const m = /^[xyz]mm(\d+)$/.exec(r); return m ? ['xmm', 'ymm', 'zmm'].map(p => p + m[1]) : [r]; };
+// per-element pseudo-variables for arrays (T x[N], std::array): acc[0], acc[1], ... from DWARF pieces or the stack slot
+function elements(f, v){
+  const [n, es] = v.arr, out = [];
+  if (n > 64) return out;
+  for (let i = 0; i < n; i++){
+    const lo = i * es, hi = lo + es, segs = [];
+    for (const s of v.segs){
+      let k = null, lab = '', hl = [], cr = [], sl = [];
+      if (s.pc){
+        let off = 0; const parts = [];
+        for (const p of s.pc){ if (off < hi && off + p[2] > lo) parts.push(p); off += p[2]; }
+        const ks = [...new Set(parts.map(p => p[0]))].filter(x => x !== 'gone');
+        if (!ks.length) continue;
+        k = ['stack', 'mem', 'reg', 'value'].find(x => ks.includes(x)) || ks[0];
+        const regs = [...new Set(parts.filter(p => p[0] === 'reg').map(p => p[1]))];
+        lab = k === 'reg' ? (regs.length === 1 ? regs[0] : '{' + regs.join(',') + '}') : k === 'value' ? '= computed' : parts[0][1].replace(/^(stack|memory) /, '');
+        hl = regs.flatMap(vecAliases);
+      } else if (s.k === 'stack' && s.cr && s.cr.length){
+        k = 'stack';
+        const m = /^\[(\w+)([+-]0x[0-9a-f]+|[+-]\d+)?\]$/.exec(s.lab);
+        const o = parseInt(m && m[2] || '0') + lo;
+        lab = m ? (o ? `[${m[1]}${o < 0 ? '-' : '+'}0x${Math.abs(o).toString(16)}]` : `[${m[1]}]`) : `${s.lab} +${lo}`;
+        cr = [[s.cr[0][0] + lo, es]]; sl = [lab];
+      } else { k = s.k; lab = s.lab; hl = s.hl; }
+      segs.push({r0: s.r0, r1: s.r1, k, lab, d: s.d + ` (element ${i}: bytes ${lo}-${hi - 1})`, hl, sl, cr});
+    }
+    const tot = {}; let all = 0;
+    for (const s of segs){ tot[s.k] = (tot[s.k] || 0) + s.r1 - s.r0 + 1; all += s.r1 - s.r0 + 1; }
+    const pall = v.segs.reduce((a, s) => a + s.r1 - s.r0 + 1, 0) || 1;
+    const bd = {}; for (const [k, c] of Object.entries(tot)) bd[k] = Math.round(1000 * c / pall) / 10;
+    if (all < pall) bd.gone = Math.round(1000 * (pall - all) / pall) / 10;
+    const st = !segs.length ? 'GONE' : tot.stack ? (tot.reg ? 'SPILL' : 'STACK') : tot.reg ? 'REG' : tot.mem ? 'MEM' : 'VALUE';
+    out.push({n: `${v.n}[${i}]`, inl: v.inl, p: v.p, line: v.line, sz: es, st, bd, tmp: false,
+              vec: v.arr[3] ? v.arr[2] : null, segs, cp: [], parent: v.i, el: i, idle: v.idle});
+  }
+  return out;
+}
+function prep(f){
+  if (f._prep) return;
+  f._prep = true;
+  const base = f.vars.length;
+  for (let i = 0; i < base; i++){ const v = f.vars[i]; v.i = i; if (v.arr) for (const e of elements(f, v)) f.vars.push(e); }
+  f.vars.forEach((v, i) => {
+    v.i = i;
+    const rc = new Set();
+    for (const s of v.segs) for (const r of regsOf(s)) rc.add(regClass(r));
+    for (const c of (v.cp || [])) for (const r of c.regs) rc.add(regClass(r));
+    v.rc = rc;
+  });
+  const lr = {}; for (const L of f.loops) lr[L.id] = L.rows || [];
+  for (const v of f.vars) if (v.idle) v.idleRows = new Set(v.idle.flatMap(id => lr[id] || []));
+  if (!seeded.has(cur) && DATA.pins && DATA.pins.length){ addTL(f.vars.filter(v => DATA.pins.includes(v.n) && v.parent == null)); }
+  seeded.add(cur);
+}
+// filters of the Variables tab: within a group any chip matches, across groups all must
+const WHERE = [['gpr', 'GPR', v => v.rc.has('gpr')], ['simd', 'SIMD', v => v.rc.has('simd')], ['mask', 'mask', v => v.rc.has('mask')],
+  ['stack', 'stack', v => !!(v.bd.stack)], ['spill', 'spilled / reloaded', v => v.st === 'SPILL' || (v.cp || []).some(c => c.how === 'load')],
+  ['value', 'computed', v => !!(v.bd.value)], ['mem', 'memory', v => !!(v.bd.mem)], ['gone', 'optimized out', v => !v.segs.length]];
+const KINDS = [['param', 'parameters', v => v.p && !v.tmp], ['local', 'locals', v => !v.p && !v.tmp && !v.inl], ['inl', 'inlined', v => !!v.inl],
+  ['vec', 'SIMD types', v => !!v.vec || !!(v.arr && v.arr[3])], ['arr', 'arrays & elements', v => !!v.arr || v.parent != null],
+  ['tmp', 'compiler temporaries', v => v.tmp]];
 function vmatch(v, q){
   const terms = (q || '').toLowerCase().split(/[\s,]+/).filter(Boolean);
   if (!terms.length) return true;
@@ -5467,16 +5764,14 @@ function vmatch(v, q){
                      : t[0] === '@' ? (v.inl || '').toLowerCase().includes(t.slice(1))
                      : v.n.toLowerCase().includes(t));
 }
+function listVars(f){
+  const W = WHERE.filter(x => vfil.where.has(x[0])), K = KINDS.filter(x => vfil.kind.has(x[0]));
+  return f.vars.filter(v => vmatch(v, vsearch) && (!W.length || W.some(x => x[2](v))) && (!K.length || K.some(x => x[2](v))));
+}
 function laneVars(f){
-  const all = f.vars.map((v, i) => Object.assign(v, {i}));
-  const must = v => v.i === sel || isPinned(v);
-  let vars;
-  if (onlyPins) vars = all.filter(must);
-  else if (vq) vars = all.filter(v => must(v) || vmatch(v, vq));      // a search also finds optimized-out and temporaries
-  else vars = all.filter(v => must(v) || ((showGone || v.segs.length) && (showTmp || !v.tmp)));
-  vars = vars.filter(v => must(v) || !hidden.has(v.i));
-  const pr = v => isPinned(v) ? pins.indexOf(v.n) : pins.length;
-  return vars.sort((a, b) => pr(a) - pr(b) || a.i - b.i);
+  prep(f);
+  const pos = v => { const k = onTL.indexOf(vkey(v)); return k < 0 ? onTL.length : k; };
+  return f.vars.filter(v => onTimeline(v) || v.i === sel).sort((a, b) => pos(a) - pos(b) || a.i - b.i);
 }
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -5487,7 +5782,7 @@ function funcLabel(i){
   const f = DATA.funcs[i];
   const sp = f.vars.filter(v => !v.tmp && (v.st==='SPILL'||v.st==='STACK')).length;
   const rl = reloads(f), sr = serious(f);
-  const tags = [f.heat ? f.heat.share.toFixed(1) + '% hot' : '', sp ? `${sp} on stack` : '', rl ? `${rl} reload${rl>1?'s':''}` : '',
+  const tags = [f.inlines ? 'inlines ' + f.inlines.join(', ') : '', f.heat ? f.heat.share.toFixed(1) + '% hot' : '', sp ? `${sp} on stack` : '', rl ? `${rl} reload${rl>1?'s':''}` : '',
                 sr ? `${sr} issue${sr>1?'s':''}` : ''].filter(Boolean).join(', ');
   return (f.bin && DATA.multi ? `[${f.bin}]  ` : '') + f.name + (tags ? `  (${tags})` : '');
 }
@@ -5508,18 +5803,14 @@ function init(){
   fs.onchange = () => { if (fs.value !== '') goFunc(+fs.value); };
   $('fq').oninput = e => fillFuncs(e.target.value);
   $('fq').onkeydown = e => { if (e.key === 'Enter'){ const o = [...fs.options].find(o => o.value !== ''); if (o) goFunc(+o.value); } };
-  let vt = 0;
-  $('vq').oninput = e => { clearTimeout(vt); vt = setTimeout(() => { vq = e.target.value.trim(); render(); }, 120); };
-  $('vq').onkeydown = e => { if (e.key === 'Escape'){ e.target.value = ''; vq = ''; render(); } };
+
   $('src').onchange = e => { showSrc = e.target.checked; render(); };
-  $('gone').onchange = e => { showGone = e.target.checked; render(); };
-  $('tmps').onchange = e => { showTmp = e.target.checked; render(); };
   $('next').onclick = () => jump(1); $('prev').onclick = () => jump(-1);
   $('llm').onclick = copyLLM; $('mclose').onclick = () => $('modal').style.display = 'none';
   document.addEventListener('keydown', e => {
     if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
     if (e.key === 'j') jump(1); else if (e.key === 'k') jump(-1);
-    else if (e.key === '/'){ e.preventDefault(); $('vq').focus(); }
+    else if (e.key === '/'){ e.preventDefault(); tab = 'vars'; $('drawer').classList.remove('closed'); renderTabs(); $('vsearch').focus(); }
     else if (e.key === 'Escape'){ $('modal').style.display = 'none'; }
   });
   const v = $('view');
@@ -5527,39 +5818,51 @@ function init(){
     const a = e.target.closest('[data-act]');
     if (a){
       const act = a.dataset.act;
-      if (act === 'gofn'){ goFunc(+a.dataset.fi); return; }
-      if (act === 'clearq'){ vq = ''; $('vq').value = ''; }
-      else if (act === 'onlypins') onlyPins = !onlyPins;
-      else if (act === 'unpinall'){ pins = []; onlyPins = false; savePins(); }
-      else if (act === 'unhide') hidden.clear();
+      if (act === 'quick'){
+        const f = DATA.funcs[cur], q = a.dataset.q;
+        addTL(f.vars.filter(v => v.parent == null && (q.startsWith('spilled') ? !v.tmp && (v.st === 'SPILL' || v.st === 'STACK') :
+          q.startsWith('SIMD') ? v.rc.has('simd') : q === 'GPRs' ? !v.tmp && v.rc.has('gpr') : v.p)));
+      }
       else if (act === 'lanes') allLanes = !allLanes;
       else if (act === 'next') rowPage++;
       else if (act === 'prev') rowPage = Math.max(0, rowPage - 1);
       render(act !== 'lanes');
       return;
     }
-    const pn = e.target.closest('[data-pin]');
-    if (pn){ togglePin(pn.dataset.pin); render(); return; }
-    const hd = e.target.closest('[data-hide]');
-    if (hd){ const vi = +hd.dataset.hide; hidden.add(vi); if (sel === vi) sel = -1; render(); return; }
+    const rm = e.target.closest('[data-rm]');
+    if (rm){ const vi = +rm.dataset.rm; delTL([DATA.funcs[cur].vars[vi]]); if (sel === vi) sel = -1; render(); return; }
     const t = e.target.closest('[data-v]'); if (!t) return;
     const vi = +t.dataset.v; sel = (sel === vi) ? -1 : vi; render();
   });
   v.addEventListener('mousemove', tip); v.addEventListener('mouseleave', () => $('tip').style.display='none');
   $('panel').addEventListener('click', e => {
-    const pn = e.target.closest('[data-pin]');
-    if (pn){ togglePin(pn.dataset.pin); render(); return; }
+    const ad = e.target.closest('[data-add]');
+    if (ad){
+      const f = DATA.funcs[cur], v = f.vars[+ad.dataset.add];
+      if (onTimeline(v)) delTL([v]); else addTL([v]);
+      render(); return;
+    }
+    const ch = e.target.closest('[data-chip]');
+    if (ch){ const [g, id] = ch.dataset.chip.split(':'); const S = vfil[g]; S.has(id) ? S.delete(id) : S.add(id); fillVarList(); return; }
+    const bulk = e.target.closest('[data-bulk]');
+    if (bulk){
+      const f = DATA.funcs[cur];
+      if (bulk.dataset.bulk === 'add') addTL(listVars(f));
+      else if (bulk.dataset.bulk === 'rm') delTL(listVars(f));
+      else { onTL = []; vfil.where.clear(); vfil.kind.clear(); }
+      render(); return;
+    }
     const pv = e.target.closest('[data-pv]');
     if (pv){
       const vi = +pv.dataset.pv, v = DATA.funcs[cur].vars[vi];
-      sel = vi; hidden.delete(vi); render();
+      addTL([v]); sel = vi; render();
       if (v.segs.length) goRow(v.segs[0].r0);
       return;
     }
     const t = e.target.closest('[data-go]'); if (!t) return;
     const [fi, row, vname] = t.dataset.go.split('|');
     if (+fi !== cur) goFunc(+fi);
-    if (vname){ const vi = DATA.funcs[cur].vars.findIndex(x => x.n === vname); if (vi >= 0) sel = vi; render(); }
+    if (vname){ const f = DATA.funcs[cur]; prep(f); const vi = f.vars.findIndex(x => x.n === vname); if (vi >= 0){ sel = vi; addTL([f.vars[vi]]); } render(); }
     goRow(+row);
   });
   new ResizeObserver(() => document.documentElement.style.setProperty('--hh', $('top').offsetHeight + 'px')).observe($('top'));
@@ -5569,7 +5872,7 @@ function init(){
 let FORDER = [];
 function shortName(n){ const s = n.replace(/\(.*$/, ''); return s.length > 48 ? '…' + s.slice(-47) : s; }
 function goFunc(fi){
-  cur = fi; sel = -1; rowPage = 0; hidden.clear();
+  cur = fi; sel = -1; rowPage = 0;
   const fs = $('fn'); if (![...fs.options].some(o => o.value === String(fi))) { $('fq').value = ''; fillFuncs(''); }
   fs.value = cur; render(true);
 }
@@ -5644,12 +5947,11 @@ function render(reset){
   if (!allLanes && vars.length > LANE_CAP){
     // keep the most relevant lanes: the selected one, spilled/reloaded ones, params, then by coverage
     const evn = {}; for (const e of f.ev) evn[e.v] = (evn[e.v] || 0) + 1;
-    const score = v => (v.i === sel || isPinned(v) ? 1e9 : 0) + (evn[v.i] || 0) * 100 + ((v.st === 'SPILL' || v.st === 'STACK') ? 500 : 0) +
+    const score = v => (v.i === sel ? 1e9 : 0) - onTL.indexOf(vkey(v)) * 1e6 + (evn[v.i] || 0) * 100 + ((v.st === 'SPILL' || v.st === 'STACK') ? 500 : 0) +
       (v.p ? 200 : 0) + v.segs.reduce((a, s) => a + s.r1 - s.r0 + 1, 0) / 50;
     const keepSet = new Set(vars.slice().sort((a, b) => score(b) - score(a)).slice(0, LANE_CAP).map(v => v.i));
     vars = vars.filter(v => keepSet.has(v.i));
   }
-  const nMatch = vq ? f.vars.filter(v => vmatch(v, vq)).length : 0;
   const R = f.rows.length;
   for (const v of vars){
     v.at = new Int32Array(R).fill(-1);
@@ -5682,22 +5984,19 @@ function render(reset){
   out.push(`<div class="r hd"><div class="c addr">address</div><div class="c hc">${hw ? 'heat' : ''}</div><div class="c gut">${gw ? '<span class="muted" style="padding-left:4px">loop</span>' : ''}</div><div class="c asm">instruction</div>`);
   for (const v of vars){
     const bd = Object.entries(v.bd).map(([k,p]) => `<span style="width:${p}%;background:${KC[k]||'var(--chip)'}"></span>`).join('');
-    const sub = v.tmp ? 'compiler temp' : (v.inl ? '@'+v.inl : (v.p ? 'param' : 'local')) + (v.line ? ' :'+v.line : '');
+    const sub = v.tmp ? 'compiler temp' : v.parent != null ? 'element of ' + f.vars[v.parent].n : (v.inl ? '@'+v.inl : (v.p ? 'param' : 'local')) + (v.line ? ' :'+v.line : '');
     const rl = (v.cp||[]).some(c=>c.how==='load') ? '<span class="st RL" title="reloaded from the stack into a register">↑</span>' : '';
-    out.push(`<div class="vh${v.i===sel?' sel':''}${v.tmp?' tmp':''}${isPinned(v)?' pinned':''}" data-v="${v.i}" title="${esc(v.n)}${v.inl?' (inlined from '+esc(v.inl)+')':''}${v.tmp?' - a value the compiler spilled to the stack; it has no source variable':''}&#10;${esc(Object.entries(v.bd).map(([k,p])=>KN[k]+' '+p+'%').join(', '))}${v.sz?'&#10;'+v.sz+' bytes':''}${v.vec?'&#10;vector '+esc(v.vec):''}">
-      <div class="nm"><span class="x" data-hide="${v.i}" title="hide this lane">×</span><span class="pin${isPinned(v)?' on':''}" data-pin="${esc(v.n)}" title="${isPinned(v)?'unpin':'pin: always show variables named '+esc(v.n)+', first, in every function'}">${isPinned(v)?'★':'☆'}</span>${esc(v.n)}</div><div class="sub"><span class="st ${v.st}">${v.st}</span>${rl}${esc(sub)}</div><div class="bd">${bd}</div></div>`);
+    out.push(`<div class="vh${v.i===sel?' sel':''}${v.tmp?' tmp':''}${v.parent!=null?' el':''}" data-v="${v.i}" title="${esc(v.n)}${v.inl?' (inlined from '+esc(v.inl)+')':''}${v.tmp?' - a value the compiler spilled to the stack; it has no source variable':''}&#10;${esc(Object.entries(v.bd).map(([k,p])=>KN[k]+' '+p+'%').join(', '))}${v.sz?'&#10;'+v.sz+' bytes':''}${v.vec?'&#10;vector '+esc(v.vec):''}">
+      <div class="nm"><span class="x" data-rm="${v.i}" title="remove from the timeline">×</span>${esc(v.n)}</div><div class="sub"><span class="st ${v.st}">${v.st}</span>${rl}${esc(sub)}</div><div class="bd">${bd}</div></div>`);
   }
   out.push('</div>');
   const notes = [];
-  if (vq && !nMatch){
-    const elsewhere = DATA.funcs.map((g, gi) => [gi, g.vars.filter(v => vmatch(v, vq)).length]).filter(([gi, n]) => n && gi !== cur);
-    notes.push(`no variable here matches “${esc(vq)}”` + (elsewhere.length ? ' · found in ' + elsewhere.slice(0, 8).map(([gi, n]) =>
-      `<button data-act="gofn" data-fi="${gi}" title="${esc(DATA.funcs[gi].name)}">${esc(shortName(DATA.funcs[gi].name))} (${n})</button>`).join(' ') +
-      (elsewhere.length > 8 ? ` and ${elsewhere.length - 8} more` : '') : ' in any function') + ' <button data-act="clearq">clear filter</button>');
-  } else if (vq) notes.push(`${nMatch} of ${f.vars.length} variables match “${esc(vq)}” <button data-act="clearq">clear filter</button>`);
-  else if (!vars.length) notes.push('No variables with a location in this function. Tick “optimized-out variables” or search above to see the rest.');
-  if (pins.length) notes.push(`pinned: ${pins.map(esc).join(', ')} <button data-act="onlypins">${onlyPins ? 'show others too' : 'only pinned'}</button> <button data-act="unpinall">unpin all</button>`);
-  if (hidden.size) notes.push(`${hidden.size} lane${hidden.size>1?'s':''} hidden <button data-act="unhide">show again</button>`);
+  if (!vars.length){
+    const q = (lab, fn) => { const n = f.vars.filter(fn).length; return n ? `<button data-act="quick" data-q="${lab}">${lab} (${n})</button>` : ''; };
+    out.push(`<div class="empty">The timeline is empty. Add variables in the <b>Variables</b> tab (<b>+</b> on a row, or filter and “add all shown”), or add: ` +
+      [q('spilled / on stack', v => v.parent == null && !v.tmp && (v.st === 'SPILL' || v.st === 'STACK')), q('SIMD registers', v => v.parent == null && v.rc.has('simd')),
+       q('GPRs', v => v.parent == null && !v.tmp && v.rc.has('gpr')), q('parameters', v => v.p && v.parent == null)].join('') + '</div>');
+  }
   if (nAll > vars.length) notes.push(`showing ${vars.length} of ${nAll} variables (spilled/reloaded and parameters first) <button data-act="lanes">show all</button>`);
   else if (allLanes && nAll > LANE_CAP) notes.push(`showing all ${nAll} variables <button data-act="lanes">show the ${LANE_CAP} most relevant</button>`);
   if (pages > 1) notes.push(`rows ${j0 + 1}-${j1} of ${vis.length} ` +
@@ -5758,7 +6057,8 @@ function render(reset){
         lab = `<span class="${lc}" style="--k:${KT[dd.k]}">${esc(t)}</span>`;
       }
       const thin = dd.c ? `<div class="tbar${start?' s':''}${end?' e':''}"></div>` : '';
-      return `<div class="ln${on}" style="${gc}" data-v="${v.i}" data-r="${r}">${thin}<div class="bar ${dd.k}${start?' s':''}${end?' e':''}" style="--k:${KC[dd.k]}"></div>${lab}</div>`;
+      const idle = dd.k === 'stack' && v.idleRows && v.idleRows.has(r) ? ' idle' : '';
+      return `<div class="ln${on}" style="${gc}" data-v="${v.i}" data-r="${r}">${thin}<div class="bar ${dd.k}${start?' s':''}${end?' e':''}${idle}" style="--k:${KC[dd.k]}"></div>${lab}</div>`;
     }).join('');
     out.push(`<div class="${cls}" data-r="${r}">${left}${lanes}</div>`);
   }
@@ -5772,7 +6072,8 @@ function render(reset){
 function renderTabs(){
   const f = DATA.funcs[cur];
   const fn = f.findings.filter(x => x.sev !== 'info').length;
-  const tabs = [['findings', 'Findings', fn], ['vars', 'Variables', f.vars.length], ['loops', 'Loops', f.loops.length], ['frame', 'Frame', null],
+  prep(f);
+  const tabs = [['vars', 'Variables', f.vars.filter(v => v.parent == null).length], ['findings', 'Findings', fn], ['loops', 'Loops', f.loops.length], ['frame', 'Frame', null],
                 ['types', 'Types', (f.types||[]).length]];
   if (DATA.diff) tabs.push(['diff', 'Diff', DATA.diff.functions.filter(e => e.status !== 'same').length]);
   tabs.push(['build', 'Build', null]);
@@ -5788,7 +6089,8 @@ function renderTabs(){
   const P = $('panel');
   P.onchange = e => { if (e.target.id === 'finfo'){ showInfo = e.target.checked; renderTabs(); } };
   if (tab === 'findings') P.innerHTML = panelFindings(f);
-  else if (tab === 'vars') P.innerHTML = panelVars(f);
+  P.classList.toggle('vp', tab === 'vars');
+  if (tab === 'vars'){ P.innerHTML = panelVars(f); fillVarList(); }
   else if (tab === 'loops') P.innerHTML = panelLoops(f);
   else if (tab === 'frame') P.innerHTML = panelFrame(f);
   else if (tab === 'types') P.innerHTML = panelTypes(f);
@@ -5817,22 +6119,44 @@ function panelLoops(f){
     `</tbody></table><p class="muted">Cycle estimates: llvm-mca${f.loops.find(L=>L.mca&&L.mca.cpu)?' on '+esc(f.loops.find(L=>L.mca&&L.mca.cpu).mca.cpu):''}, steady state with L1 hits and perfect branch prediction; time inside called functions is not included.</p>`;
 }
 function panelVars(f){
-  const evn = {}; for (const e of f.ev) evn[e.v] = (evn[e.v] || [0, 0]), evn[e.v][e.k === 'store' ? 0 : 1]++;
-  const shown = new Set(laneVars(f).map(v => v.i));
+  const chip = (g, [id, lab, fn]) => { const n = f.vars.filter(fn).length;
+    return `<button class="chip${vfil[g].has(id) ? ' on' : ''}" data-chip="${g}:${id}"${n ? '' : ' disabled style="opacity:.4"'}>${lab}<span class="cc">${n}</span></button>`; };
+  return `<div class="vctl"><input id="vsearch" class="q" type="search" placeholder="name  @inlined-from  :line" value="${esc(vsearch)}" title="Any of the words: part of the name, @ part of the inlined-from function, : declaration line (press / anywhere)">` +
+    `<span class="chips"><span class="gl">in</span>${WHERE.map(x => chip('where', x)).join('')}</span>` +
+    `<span class="chips"><span class="gl">kind</span>${KINDS.map(x => chip('kind', x)).join('')}</span></div>` +
+    `<div class="vctl"><span id="vcount" class="muted"></span><button data-bulk="add">add all shown</button><button data-bulk="rm">remove shown</button><button data-bulk="clear">clear timeline and filters</button></div><div id="vlist"></div>`;
+}
+function fillVarList(){
+  const f = DATA.funcs[cur], el = $('vlist'); if (!el) return;
+  const inp = $('vsearch');
+  if (inp && !inp.oninput) inp.oninput = e => { vsearch = e.target.value.trim(); fillVarList(); };
+  for (const b of document.querySelectorAll('#panel [data-chip]')){ const [g, id] = b.dataset.chip.split(':'); b.classList.toggle('on', vfil[g].has(id)); }
+  const evn = {}; for (const e of f.ev){ evn[e.v] = evn[e.v] || [0, 0]; evn[e.v][e.k === 'store' ? 0 : 1]++; }
   const rank = {SPILL: 0, STACK: 1, MEM: 2, REG: 3, VALUE: 4, GONE: 5};
-  const list = f.vars.map((v, i) => Object.assign(v, {i})).filter(v => !vq || vmatch(v, vq))
-    .sort((a, b) => (isPinned(b) - isPinned(a)) || (a.tmp - b.tmp) || ((rank[a.st] ?? 9) - (rank[b.st] ?? 9)) || a.n.localeCompare(b.n));
-  if (!list.length) return `<p class="muted">No variable in this function matches “${esc(vq)}”.</p>`;
-  const rows = list.map(v => {
-    const where = v.tmp ? 'compiler temporary' : (v.inl ? 'inlined from ' + v.inl : (v.p ? 'parameter' : 'local')) + (v.line ? ', line ' + v.line : '');
+  const shown = listVars(f), keep = new Set(shown.map(v => v.i));
+  // parents first, their elements right under them (an element that matches brings its array along)
+  const top = f.vars.filter(v => v.parent == null && (keep.has(v.i) || f.vars.some(e => e.parent === v.i && keep.has(e.i))))
+    .sort((a, b) => (a.tmp - b.tmp) || ((rank[a.st] ?? 9) - (rank[b.st] ?? 9)) || a.n.localeCompare(b.n));
+  $('vcount').textContent = `${shown.length} of ${f.vars.length} shown · ${laneVars(f).length} on the timeline`;
+  if (!top.length){ el.innerHTML = '<p class="muted">No variable matches.</p>'; return; }
+  const row = v => {
+    const where = v.tmp ? 'compiler temporary' : v.parent != null ? 'element ' + v.el : (v.inl ? 'inlined from ' + v.inl : (v.p ? 'parameter' : 'local')) + (v.line ? ', line ' + v.line : '');
     const bd = Object.entries(v.bd).map(([k, p]) => KN[k] + ' ' + p + '%').join(', ') || 'no location (optimized out)';
     const [st, ld] = evn[v.i] || [0, 0];
-    return `<tr class="click" data-pv="${v.i}"><td><span class="pv${isPinned(v)?' on':''}" data-pin="${esc(v.n)}" title="pin: always show it, first, in every function">${isPinned(v)?'★':'☆'}</span></td>` +
-      `<td><b class="mono">${esc(v.n)}</b>${shown.has(v.i) ? '' : ' <span class="muted">(not shown)</span>'}</td><td><span class="st ${v.st}">${v.st}</span></td>` +
-      `<td>${esc(where)}</td><td class="muted">${esc(bd)}${v.vec ? ' · vector ' + esc(v.vec) : ''}</td><td class="n">${st || ''}</td><td class="n">${ld || ''}</td></tr>`;
-  }).join('');
-  return `<p class="muted">Click a variable to show and highlight it; ☆ pins it (pinned names are shown first, in every function, and kept for next time). Filter with the box at the top.</p>` +
-    `<table class="t"><tr><th></th><th>variable</th><th>status</th><th>where</th><th>location</th><th class="n">stores</th><th class="n">reloads</th></tr>${rows}</table>`;
+    const on = onTimeline(v);
+    const rc = [...v.rc].map(c => ({gpr: 'GPR', simd: 'SIMD', mask: 'mask', x87: 'x87'}[c])).join(' ');
+    const ty = v.arr ? `${v.arr[0]} x ${v.arr[2]}` : (v.vec || '');
+    const note = v.idle && v.bd.stack ? ` <span class="muted" title="No instruction in the loop reads or writes its stack slot: the variable is unused there, or the loop works on register copies the debug info does not describe.">· slot untouched in loop ${v.idle.map(i => 'L' + i).join(', ')}</span>` : '';
+    return `<tr class="click${v.parent != null ? ' elr' : ''}" data-pv="${v.i}"><td><button class="add${on ? ' on' : ''}" data-add="${v.i}" title="${on ? 'remove from' : 'add to'} the timeline">${on ? '−' : '+'}</button></td>` +
+      `<td><b class="mono">${esc(v.n)}</b>${ty ? ' <span class="rc">' + esc(ty) + '</span>' : ''}</td><td><span class="st ${v.st}">${v.st}</span></td><td class="rc">${rc}</td>` +
+      `<td>${esc(where)}</td><td class="muted">${esc(bd)}${note}</td><td class="n">${st || ''}</td><td class="n">${ld || ''}</td></tr>`;
+  };
+  const rows = [];
+  for (const v of top){
+    rows.push(row(v));
+    for (const e of f.vars) if (e.parent === v.i && (keep.has(e.i) || keep.has(v.i))) rows.push(row(e));
+  }
+  el.innerHTML = `<table class="t"><tr><th></th><th>variable</th><th>status</th><th>in</th><th>where</th><th>location</th><th class="n">stores</th><th class="n">reloads</th></tr>${rows.join('')}</table>`;
 }
 function panelFrame(f){
   const fr = f.frame || {};
@@ -5932,14 +6256,14 @@ init();
 
 def html_function(F):
     """The parts of a function model the page needs (row-indexed)."""
-    keep_seg = ('r0', 'r1', 'k', 'lab', 'd', 'hl', 'sl', 'cr')
+    keep_seg = ('r0', 'r1', 'k', 'lab', 'd', 'hl', 'sl', 'cr', 'pc')
     vars_ = []
     for v in F['vars']:
         vars_.append({'n': v['n'], 'inl': v.get('inl'), 'p': v['p'], 'line': v.get('line'), 'sz': v.get('sz'),
-                      'st': v['st'], 'bd': v['bd'], 'tmp': v.get('tmp', False), 'vec': v.get('vec'),
+                      'st': v['st'], 'bd': v['bd'], 'tmp': v.get('tmp', False), 'vec': v.get('vec'), 'arr': v.get('arr'), 'idle': v.get('idle'),
                       'segs': [{k: s[k] for k in keep_seg if k in s} for s in v['segs']],
                       'cp': [{k: c[k] for k in ('r0', 'r1', 'regs', 'hl', 'from', 'how')} for c in v.get('cp', [])]})
-    return {'name': F['name'], 'bin': F.get('bin'), 'file': F['file'], 'line': F['line'], 'addr': F['addr'],
+    return {'name': F['name'], 'inlines': F.get('inlines'), 'bin': F.get('bin'), 'file': F['file'], 'line': F['line'], 'addr': F['addr'],
             'size': F['size'], 'rows': F['rows'], 'vars': vars_,
             'ev': [{'r': e['r'], 'v': e['v'], 'k': e['k']} for e in F['ev']],
             'hz': [{'r': h['r'], 'kind': h['kind'], 'sev': h['sev'], 'msg': h['msg']} for h in F['hz']],
@@ -6148,7 +6472,9 @@ def doctor(path, args):
       f'variables/parameters in code, {pct(st["with_location"], st["variables"])} with a location, '
       f'{pct(st["with_const"], st["variables"])} constants; location forms {dict(st["loc_forms"])}')
     funcs = B.functions(args.all)
+    nrun = sum(1 for f in funcs if '[run by ' in f[0])
     w(f'- functions regspill lists: {len(funcs)}' + ('' if args.all else ' (system-header functions hidden)') +
+      (f', {nrun} of them library code running your inlined code (thread/function/algorithm bodies)' if nrun else '') +
       f', with --all: {len(B.functions(True))}')
     big = sorted(funcs, key=lambda f: -sum(hi - lo for lo, hi in f[3]))[:int(getattr(args, 'doctor_sample', 6) or 6)]
     sample = []
