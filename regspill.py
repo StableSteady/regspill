@@ -698,14 +698,35 @@ class VarInfo:
             parts.append(color(f'{k} {pct:.0f}%' if pct >= 1 else f'{k} <1%', k))
         return '  '.join(parts)
 
-    def entry_at(self, addr):
+    def _build_index(self):
+        iv = []
         for i, (lo, hi, _) in enumerate(self.entries):
             if lo is None:
-                if any(slo <= addr < shi for slo, shi in self.scope):
-                    return i
-            elif lo <= addr < hi:
-                return i
-        return -1
+                iv += [(slo, shi, i) for slo, shi in self.scope]
+            else:
+                iv.append((lo, hi, i))
+        iv.sort()
+        pmax, m = [], -1
+        for t in iv:
+            m = max(m, t[1])
+            pmax.append(m)
+        self._iv, self._los, self._pmax = iv, [t[0] for t in iv], pmax
+        self.span = (iv[0][0], pmax[-1]) if iv else (0, 0)
+
+    def entry_at(self, addr):
+        """Index of the first location entry covering addr, or -1 (binary search over sorted ranges)."""
+        if getattr(self, '_iv', None) is None:
+            self._build_index()
+        if not self._iv or addr < self.span[0] or addr >= self.span[1]:
+            return -1
+        best = -1
+        j = bisect.bisect_right(self._los, addr) - 1
+        while j >= 0 and self._pmax[j] > addr:
+            lo, hi, i = self._iv[j]
+            if lo <= addr < hi and (best < 0 or i < best):
+                best = i
+            j -= 1
+        return best
 
 
 def type_size(die):
@@ -2100,7 +2121,8 @@ def simd_summary(v):
     return s + (', ' + ', '.join(extra) if extra else '') + regs
 
 
-def simd_hazards(objs, cfg, memops, call_names, pretty, cpu, binary_avx, returns_vector, vector_abi):
+def simd_hazards(objs, cfg, memops, call_names, pretty, cpu, binary_avx, returns_vector, vector_abi,
+                 legacy_sse=lambda a: None):
     """Vector-specific hazards in one function (x86). -> list of {k, kind, sev, msg}."""
     out = []
     n = len(objs)
@@ -2195,7 +2217,12 @@ def simd_hazards(objs, cfg, memops, call_names, pretty, cpu, binary_avx, returns
         else:
             if cfg.target[k] is not None and vector_abi(cfg.target[k]):
                 continue          # the callee takes or returns 256/512-bit vectors: no vzeroupper by design
+            if cfg.target[k] is not None and legacy_sse(cfg.target[k]) is False:
+                continue          # callee in this binary uses only VEX encodings: no transition (GCC omits it too)
             what = f'call to {pretty.get(k, call_names.get(k, "an unknown target"))}'
+            if COLD_CALL_RE.match((call_names.get(k) or '').split('@')[0]) or \
+                    COLD_CALL_RE.match(pretty.get(k, '').split('@')[0]):
+                continue          # error paths (__stack_chk_fail, throw, abort): not worth a vzeroupper
         if what in flagged:
             continue
         flagged.add(what)
@@ -2478,15 +2505,24 @@ def track_copies(machine, regnames, fam, cfg, objs, insns, events, out_vars):
     for e in events:
         if gen[e['_i']]:
             gens_by_var[e['v']].append(e)
+    # facts per instruction, grouped by variable (computed once, not once per variable)
+    facts_by_var = defaultdict(dict)
+    for k in range(n):
+        for (x, r) in (IN[k] or {}):
+            facts_by_var[x].setdefault(k, []).append(r)
     for vi, v in enumerate(out_vars):
-        home = {}
+        if vi not in facts_by_var:
+            v['cp'] = []              # never reloaded into / kept in a register: nothing to follow
+            continue
+        stack_rows = []
         for s in v['segs']:
-            for r in range(s['r0'], s['r1'] + 1):
-                home[r] = s['k']
+            if s['k'] == STACK:
+                stack_rows.append((s['r0'], s['r1']))
+        vf = facts_by_var[vi]
         cps, cur = [], None
-        for k in range(n):
+        for k in sorted(vf):
             ri = insns[k][0]
-            regs = sorted(r for (x, r) in (IN[k] or {}) if x == vi) if home.get(ri) == STACK else []
+            regs = sorted(vf[k]) if any(a <= ri <= b for a, b in stack_rows) else []
             if regs and cur and cur['_regs'] == regs and cur['_k'] == k - 1:
                 cur['r1'], cur['_k'] = ri, k
                 continue
@@ -2624,10 +2660,19 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
 
     out_vars, events = [], []
     var_ranges = []          # (vi, cfa, size) for every stack home ever used
+    by_addr = sorted((o.address, k) for k, o in enumerate(objs))
+    addr_keys = [a for a, _ in by_addr]
     for vi, v in enumerate(vars_):
         segs, cur = [], None
-        for k, (ri, addr, mn, ops, blk) in enumerate(insns):
-            ei = v.entry_at(addr)
+        v.entry_at(0)                                     # builds the sorted range index
+        # instruction -> first location entry covering it, visiting only covered instructions
+        ent_of = {}
+        for lo, hi, i in sorted(v._iv, key=lambda t: -t[2]):     # later entries first, earlier ones win
+            for _, kk in by_addr[bisect.bisect_left(addr_keys, lo):bisect.bisect_left(addr_keys, hi)]:
+                ent_of[kk] = i
+        for k in sorted(ent_of):
+            ri, addr, mn, ops, blk = insns[k]
+            ei = ent_of[k]
             loc = v.entries[ei][2] if ei >= 0 else None
             if loc is None or loc.kind == GONE:
                 cur = None
@@ -2782,7 +2827,7 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
     if machine == 'EM_X86_64':
         rv = vector_type(fdie)
         hazards += simd_hazards(objs, cfg, memops, call_names, pretty, ctx.target_cpu, ctx.binary_avx(),
-                                bool(rv and rv[3] >= 32), ctx.vector_abi)
+                                bool(rv and rv[3] >= 32), ctx.vector_abi, ctx.legacy_sse_at)
 
     # ---- frame
     sp_offs = [sm.sp_cfa(k) for k in range(n)]
@@ -3139,6 +3184,10 @@ def make_findings(F, ctx):
             continue          # element traffic of arrays/structs is normal memory access (SIMD vectors are values)
         slot = next((s['sl'][0] for s in v['segs'] if s.get('sl') and s['r0'] <= e['r'] <= s['r1']),
                     next((s['sl'][0] for s in v['segs'] if s.get('sl')), 'its stack slot'))
+        mo = rows[insns[k][0]].get('mo')
+        if mo:      # quote the operand exactly as this instruction spells it ([rbp - 0xf0], not [rsp + 0x1a0])
+            op = objs[k].op_str
+            slot = op[mo[0][0]:mo[0][1]] if 0 <= mo[0][0] < mo[0][1] <= len(op) else slot
         who = f'compiler temporary {v["n"]} (no source variable)' if v.get('tmp') else f'`{v["n"]}`'
         d = cfg.depth[k]
         if e['k'] == 'load':
@@ -3173,6 +3222,18 @@ def make_findings(F, ctx):
             base(k, 'call-in-loop', 'medium', f'call to {nm or "an unknown target"} inside a loop (depth '
                  f'{cfg.depth[k]}): caller-saved registers die here, so live values must be spilled or kept '
                  f'in callee-saved registers')
+    rl = [f for f in out if f['kind'] in ('reload-in-loop', 'spill-in-loop')]
+    if len(rl) >= 40:
+        per_var = defaultdict(int)
+        for f in rl:
+            per_var[f.get('var')] += 1
+        top = sorted(per_var.items(), key=lambda t: -t[1])[:6]
+        nvars = len(per_var)
+        base(0, 'pressure-hotspot', 'high',
+             f'register pressure throughout this function: {len(rl)} spills/reloads inside loops across {nvars} '
+             f'variables/temporaries in {len(F["loops"])} loops ({F["size"]} bytes of code). Most affected: ' +
+             ', '.join(f'`{n}` ({c})' for n, c in top) +
+             '. Individual issues below are symptoms of the same cause')
     for L in F['loops']:
         m = L.get('mca')
         if m and m.get('cycles_per_iter') is not None:
@@ -3190,6 +3251,9 @@ def make_findings(F, ctx):
         else:
             w = SEV_W[f['sev']] * (1 + f['depth'])
         f['score'] = round(w, 3)
+    hot = [f for f in out if f['kind'] == 'pressure-hotspot']
+    if hot:     # the summary ranks just above the strongest of its symptoms
+        hot[0]['score'] = round(1.6 * max(f['score'] for f in out if f['kind'] in ('reload-in-loop', 'spill-in-loop')), 3)
     out.sort(key=lambda f: (-f['score'], int(f['addr'], 16)))
     return out
 
@@ -3665,6 +3729,29 @@ class Binary:
             cache[addr] = res
         return cache[addr]
 
+    def legacy_sse_at(self, addr):
+        """Does the function at addr (with debug info, in this binary) contain legacy (non-VEX) SSE?
+        True / False, or None when it is not known here (PLT stub, no debug info)."""
+        cache = self.__dict__.setdefault('_lsse', {})
+        if addr not in cache:
+            ranges = None
+            for f in self.functions(True):
+                if any(lo == addr for lo, _ in f[3]) or f[3][0][0] == addr:
+                    ranges = f[3]
+                    break
+            res = None
+            if ranges:
+                res = False
+                for lo, hi in ranges:
+                    for insn in self.md.disasm(code_bytes(self.dw.elf, lo, hi), lo):
+                        if not insn.mnemonic.startswith('v') and re.search(r'\bxmm\d', insn.op_str):
+                            res = True
+                            break
+                    if res:
+                        break
+            cache[addr] = res
+        return cache[addr]
+
     def heat_of(self, franges):
         if not self.heat:
             return 0
@@ -3897,6 +3984,11 @@ HINTS = {
     'fence': 'On x86 acquire/release loads and stores need no fence; check whether seq_cst is really needed.',
     'indirect-call': 'Devirtualise (final, templates/CRTP, a switch on a type tag) so the call can be inlined.',
     'indirect-jump': 'A dense switch became a jump table; test the hot case first or reorder the cases.',
+    'pressure-hotspot': 'The function is too big for the register allocator to keep its loops tidy, usually after '
+                        'heavy inlining. Try: profile-guided optimisation (-fprofile-generate/-fprofile-use) so '
+                        'hot paths get the registers, [[gnu::noinline]]/[[gnu::cold]] on rarely used helpers, '
+                        'splitting a large switch or state machine into separate functions, or narrower variable '
+                        'scopes. Profile first: only the hot loops matter.',
     'vector-pressure': 'Too many live vectors for the 16 ymm registers (32 with AVX-512), or vectors kept across a '
                        'call (no vector register survives a call in the SysV ABI). Try: fewer accumulators or less '
                        'unrolling, load constants as memory operands or broadcasts instead of keeping them live, '
@@ -4102,12 +4194,15 @@ def render_markdown(binaries, args, diff=None, checks=None):
         w('| function | where | size | frame | loops | stack vars | reloads in loops | top issue |' +
           (' heat |' if B.heat else ''))
         w('|---|---|---|---|---|---|---|---|' + ('---|' if B.heat else ''))
-        for F in ordered:
+        cap = len(ordered) if args.verbose else max(MD_MAX_FUNC_ROWS, args.max_functions)
+        for F in ordered[:cap]:
             m = func_metrics(F)
             top = next((f for f in F['findings'] if f['sev'] != 'info'), None)
             w(f'| `{compact_sig(F["name"])}` | {F["file"]}:{F["line"]} | {F["size"]} | {m["frame"]} | {m["loops"]} | '
               f'{m["spilled_vars"]}+{m["temps"]} tmp | {m["reloads_in_loops"]} | '
               f'{(top["sev"] + ": " + top["kind"]) if top else "-"} |' + (f' {m["heat_pct"]}% |' if B.heat else ''))
+        if len(ordered) > cap:
+            w(f'\n... {len(ordered) - cap} more functions (all of them: -v, --list, or -f NAME).')
         w('')
         allg = [(F, g) for F in funcs for g in group_findings(F['findings'])]
         allg.sort(key=lambda p: -p[1]['score'])
@@ -4176,6 +4271,9 @@ def render_issue_md(F, g, i, context, with_fn=True):
     return '\n'.join(out)
 
 
+MD_MAX_LOOPS, MD_MAX_VARS, MD_MAX_FUNC_ROWS = 25, 40, 40
+
+
 def render_function_md(F, B, args):
     out = []
     w = out.append
@@ -4193,7 +4291,13 @@ def render_function_md(F, B, args):
     for r in F['ranges'][1:]:
         if r['cold']:
             w(f'- cold part at 0x{r["lo"]:x} ({r["symbol"] or ""} in {r["section"]})')
-    for L in F['loops']:
+    loops = F['loops']
+    if len(loops) > MD_MAX_LOOPS and not args.verbose:
+        # most relevant first: hot, then inner loops with SIMD work or estimates, then bigger ones
+        loops = sorted(loops, key=lambda L: (-(L.get('heat') or 0), not L['inner'], -L['depth'],
+                                             not L.get('simd'), -L['insns']))[:MD_MAX_LOOPS]
+        loops = sorted(loops, key=lambda L: L['id'])
+    for L in loops:
         mca = L.get('mca') or {}
         est = (f', ~{mca["cycles_per_iter"]} cycles/iter, IPC {mca.get("ipc")}' if mca.get('cycles_per_iter') else '')
         w(f'- loop L{L["id"]} header 0x{L["header"]} ({L["line"]}: `{L["src"][:80]}`), depth {L["depth"]}, '
@@ -4207,7 +4311,20 @@ def render_function_md(F, B, args):
         if mca.get('bottleneck') and args.verbose:
             for b in mca['bottleneck'][:6]:
                 w(f'    - {b.strip()}')
+    if len(loops) < len(F['loops']):
+        w(f'- ... {len(F["loops"]) - len(loops)} more loops (all of them: -v, --json, or the MCP loops tool)')
     vs = [v for v in F['vars'] if v['segs'] or args.verbose]
+    hidden = 0
+    if len(vs) > MD_MAX_VARS and not args.verbose:
+        evn = defaultdict(int)
+        for e in F['ev']:
+            evn[e['v']] += 1
+        idx = {id(v): i for i, v in enumerate(F['vars'])}
+        keep = sorted(vs, key=lambda v: (-(evn.get(idx[id(v)], 0)), v['st'] not in ('SPILL', 'STACK'),
+                                         not v['p'], bool(v.get('inl'))))[:MD_MAX_VARS]
+        keep_ids = {id(v) for v in keep}
+        hidden = len(vs) - len(keep)
+        vs = [v for v in vs if id(v) in keep_ids]
     if vs:
         w('')
         w('| variable | kind | status | lives in | notes |')
@@ -4226,6 +4343,9 @@ def render_function_md(F, B, args):
                 notes.append(f'{v["sz"]} bytes')
             bd = ', '.join(f'{k} {p:.0f}%' for k, p in v['bd'].items())
             w(f'| `{v["n"]}` | {kind} | {v["st"]} ({bd}) | {var_where(v).replace("|", "/")} | {"; ".join(notes)} |')
+        if hidden:
+            w(f'\n{hidden} more variables not shown (those spilled/reloaded most come first; all of them: -v, --json, '
+              'or the MCP variable tool).')
     for key in F.get('types', [])[:6]:
         lay = B.types.get(key)
         if lay:
@@ -4703,7 +4823,7 @@ table.t.auto{width:auto;min-width:min(640px,100%)}
 .lay .cl{grid-column:1/-1;color:var(--loop);font-size:11px;border-bottom:1px dashed var(--loop)}
 pre.bn{margin:4px 0 0;font-size:11px;color:var(--mut);white-space:pre-wrap}
 #view{position:relative;overflow:auto;height:calc(100vh - var(--hh,90px))}
-.r{display:grid;grid-template-columns:var(--cols);height:19px;align-items:stretch;font-size:12px}
+.r{display:grid;grid-template-columns:var(--cols);height:19px;align-items:stretch;font-size:12px;width:max-content;min-width:100%}
 .r>div{min-width:0}
 .c{display:flex;align-items:center;white-space:nowrap;overflow:hidden;padding:0 6px}
 .addr{position:sticky;left:0;z-index:2;background:var(--bg);color:var(--mut);justify-content:flex-end}
@@ -4724,7 +4844,7 @@ pre.bn{margin:4px 0 0;font-size:11px;color:var(--mut);white-space:pre-wrap}
 .r.s{height:20px}
 .r.s .addr{color:var(--src);font-size:11px}
 .r.s .asm{color:var(--src);font-style:italic;font-size:11.5px;border-top:1px solid var(--line)}
-.r.s .ln{border-top:1px solid var(--line)}
+.r.s{box-shadow:inset 0 1px 0 var(--line)}
 .r.g .asm{color:var(--fg);font-size:11.5px;justify-content:center;background:var(--row);font-weight:600}
 .sf{font-style:normal;font-size:10.5px;color:var(--mut);margin-right:2px}
 mark{background:var(--hl);color:inherit;border-radius:2px;padding:0 1px}
@@ -4748,6 +4868,8 @@ mark{background:var(--hl);color:inherit;border-radius:2px;padding:0 1px}
 .st.RL{color:var(--reg-t);border:1px solid var(--reg);background:none}
 .vh.sel{background:var(--live);border-radius:6px 6px 0 0}
 .ln{position:relative;cursor:pointer}
+.bignote{position:sticky;left:0;padding:6px 10px;font:12px system-ui,sans-serif;color:var(--mut);background:var(--bg);border-bottom:1px solid var(--line)}
+.bignote button{font:inherit;padding:1px 8px;margin-left:4px}
 .bar{position:absolute;left:9px;top:0;bottom:0;width:6px;background:var(--k)}
 .bar.s{top:3px;border-radius:3px 3px 0 0}
 .bar.e{bottom:3px;border-radius:0 0 3px 3px}
@@ -4798,6 +4920,9 @@ const HZ = {'div':'div','fp-div':'fdiv','atomic':'atomic','fence':'fence','seria
   'indirect-call':'indirect','indirect-jump':'ind. jump','heavy-call':'heavy call','jcc-erratum':'JCC 32B','sf-trip':'st→ld',
   'sf-stall':'SF stall','loop-align':'align','large-frame':'big frame'};
 let cur = 0, sel = -1, showSrc = true, showGone = false, showTmp = true, tab = 'findings', VIS = [];
+// big functions (thousands of rows, hundreds of inlined variables): cap lanes and render rows in pages
+const LANE_CAP = 48, ROW_PAGE = 4000;
+let allLanes = false, rowPage = 0;
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const reEsc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -4826,7 +4951,7 @@ function init(){
     DATA.funcs.forEach((f, i) => { const n = reloads(f) * 3 + serious(f); if (n > bn){ bn = n; best = i; } });
   }
   cur = best; fs.value = cur;
-  fs.onchange = () => { cur = +fs.value; sel = -1; render(true); };
+  fs.onchange = () => { cur = +fs.value; sel = -1; rowPage = 0; render(true); };
   $('src').onchange = e => { showSrc = e.target.checked; render(); };
   $('gone').onchange = e => { showGone = e.target.checked; render(); };
   $('tmps').onchange = e => { showTmp = e.target.checked; render(); };
@@ -4839,6 +4964,15 @@ function init(){
   });
   const v = $('view');
   v.addEventListener('click', e => {
+    const a = e.target.closest('[data-act]');
+    if (a){
+      const act = a.dataset.act;
+      if (act === 'lanes') allLanes = !allLanes;
+      else if (act === 'next') rowPage++;
+      else if (act === 'prev') rowPage = Math.max(0, rowPage - 1);
+      render(act !== 'lanes');
+      return;
+    }
     const t = e.target.closest('[data-v]'); if (!t) return;
     const vi = +t.dataset.v; sel = (sel === vi) ? -1 : vi; render();
   });
@@ -4846,7 +4980,7 @@ function init(){
   $('panel').addEventListener('click', e => {
     const t = e.target.closest('[data-go]'); if (!t) return;
     const [fi, row, vname] = t.dataset.go.split('|');
-    if (+fi !== cur){ cur = +fi; $('fn').value = cur; sel = -1; render(true); }
+    if (+fi !== cur){ cur = +fi; $('fn').value = cur; sel = -1; rowPage = 0; render(true); }
     if (vname){ const vi = DATA.funcs[cur].vars.findIndex(x => x.n === vname); if (vi >= 0) sel = vi; render(); }
     goRow(+row);
   });
@@ -4869,8 +5003,14 @@ function markRows(f){
   return [...s].sort((a, b) => a - b);
 }
 function goRow(r){
-  const view = $('view'), el = view.querySelector(`.r[data-r="${r}"]`);
-  if (!el) return;
+  let view = $('view'), el = view.querySelector(`.r[data-r="${r}"]`);
+  if (!el){
+    const j = VIS.indexOf(r);
+    if (j < 0) return;
+    rowPage = Math.floor(j / ROW_PAGE); render(); view = $('view');
+    el = view.querySelector(`.r[data-r="${r}"]`);
+    if (!el) return;
+  }
   view.scrollTop = el.offsetTop - view.clientHeight / 2;
   el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash');
 }
@@ -4906,7 +5046,16 @@ function render(reset){
   const fr = f.frame || {};
   $('meta').textContent = `${f.bin && DATA.multi ? f.bin+' · ' : ''}${f.file}${f.line?':'+f.line:''} · 0x${f.addr} · ${f.size} bytes` +
     (fr.bytes != null ? ` · frame ${fr.bytes} B` : '') + (f.heat ? ` · ${f.heat.share.toFixed(1)}% of ${f.heat.unit}` : '');
-  const vars = f.vars.map((v,i) => Object.assign(v, {i})).filter(v => (showGone || v.segs.length) && (showTmp || !v.tmp));
+  let vars = f.vars.map((v,i) => Object.assign(v, {i})).filter(v => (showGone || v.segs.length) && (showTmp || !v.tmp));
+  const nAll = vars.length;
+  if (!allLanes && vars.length > LANE_CAP){
+    // keep the most relevant lanes: the selected one, spilled/reloaded ones, params, then by coverage
+    const evn = {}; for (const e of f.ev) evn[e.v] = (evn[e.v] || 0) + 1;
+    const score = v => (v.i === sel ? 1e9 : 0) + (evn[v.i] || 0) * 100 + ((v.st === 'SPILL' || v.st === 'STACK') ? 500 : 0) +
+      (v.p ? 200 : 0) + v.segs.reduce((a, s) => a + s.r1 - s.r0 + 1, 0) / 50;
+    const keepSet = new Set(vars.slice().sort((a, b) => score(b) - score(a)).slice(0, LANE_CAP).map(v => v.i));
+    vars = vars.filter(v => keepSet.has(v.i));
+  }
   const R = f.rows.length;
   for (const v of vars){
     v.at = new Int32Array(R).fill(-1);
@@ -4916,6 +5065,9 @@ function render(reset){
   }
   const vis = []; f.rows.forEach((row,r) => { if (showSrc || row.t !== 's') vis.push(r); });
   VIS = vis;
+  const pages = Math.max(1, Math.ceil(vis.length / ROW_PAGE));
+  if (rowPage >= pages) rowPage = pages - 1;
+  const j0 = rowPage * ROW_PAGE, j1 = Math.min(vis.length, j0 + ROW_PAGE);
   const evAt = {}; for (const e of f.ev) (evAt[e.r] = evAt[e.r] || []).push(e);
   const hzAt = {}; for (const h of f.hz) (hzAt[h.r] = hzAt[h.r] || []).push(h);
   const sv = sel >= 0 ? f.vars[sel] : null;
@@ -4943,8 +5095,15 @@ function render(reset){
   }
   out.push('</div>');
   if (!vars.length) out.push('<div class="empty">No variables with a location in this function.</div>');
+  const notes = [];
+  if (nAll > vars.length) notes.push(`showing ${vars.length} of ${nAll} variables (spilled/reloaded and parameters first) <button data-act="lanes">show all</button>`);
+  else if (allLanes && nAll > LANE_CAP) notes.push(`showing all ${nAll} variables <button data-act="lanes">show the ${LANE_CAP} most relevant</button>`);
+  if (pages > 1) notes.push(`rows ${j0 + 1}-${j1} of ${vis.length} ` +
+    (rowPage > 0 ? '<button data-act="prev">previous</button> ' : '') + (rowPage < pages - 1 ? '<button data-act="next">next</button>' : ''));
+  const noteHtml = notes.length ? `<div class="bignote">${notes.join(' · ')}</div>` : '';
+  out.push(noteHtml);
 
-  vis.forEach((r, j) => {
+  for (let j = j0; j < j1; j++){ const r = vis[j];
     const row = f.rows[r];
     let cls = 'r ' + row.t + (row.cold ? ' cold' : ''), left;
     let heatc = '<div class="c hc"></div>', gut = '<div class="c gut"></div>';
@@ -4981,10 +5140,11 @@ function render(reset){
     } else {
       left = `<div class="c addr"></div>${heatc}${gut}<div class="c asm">${esc(row.x)}</div>`;
     }
-    const lanes = vars.map(v => {
+    const lanes = vars.map((v, li) => {
       const on = v.i === sel ? ' on' : '';
       const dd = disp(v, r);
-      if (!dd) return `<div class="ln${on}" data-v="${v.i}" data-r="${r}"></div>`;
+      if (!dd) return '';                // empty cells are not emitted: lanes are placed by grid column
+      const gc = `grid-column:${5 + li}`;
       const pd = j > 0 ? disp(v, vis[j-1]) : null, nd = j < vis.length-1 ? disp(v, vis[j+1]) : null;
       const start = !pd || pd.key !== dd.key, end = !nd || nd.key !== dd.key;
       let lab = '';
@@ -4996,10 +5156,11 @@ function render(reset){
         lab = `<span class="${lc}" style="--k:${KT[dd.k]}">${esc(t)}</span>`;
       }
       const thin = dd.c ? `<div class="tbar${start?' s':''}${end?' e':''}"></div>` : '';
-      return `<div class="ln${on}" data-v="${v.i}" data-r="${r}">${thin}<div class="bar ${dd.k}${start?' s':''}${end?' e':''}" style="--k:${KC[dd.k]}"></div>${lab}</div>`;
+      return `<div class="ln${on}" style="${gc}" data-v="${v.i}" data-r="${r}">${thin}<div class="bar ${dd.k}${start?' s':''}${end?' e':''}" style="--k:${KC[dd.k]}"></div>${lab}</div>`;
     }).join('');
     out.push(`<div class="${cls}" data-r="${r}">${left}${lanes}</div>`);
-  });
+  }
+  if (pages > 1) out.push(noteHtml);
   view.innerHTML = out.join('');
   view.scrollTop = keep[0]; view.scrollLeft = keep[1];
   renderTabs();

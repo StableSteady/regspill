@@ -121,6 +121,9 @@ python3 -m pytest -q tests/      # compiles examples/ with g++, checks results a
 
 ## Limits
 
+Very large functions (thousands of rows, hundreds of inlined variables) are shown in the HTML
+view with the 48 most relevant variable lanes and 4000 rows per page (buttons show all / page on);
+Markdown lists the 40 most relevant variables, 25 loops and 40 functions (`-v` for everything).
 Only x86-64 is tested; AArch64/ARM/RISC-V paths exist but are unverified (SIMD analysis is x86
 only). Rules naming unknown checks fail rather than pass silently. Arrays walked by an
 advancing pointer are not attributed to the array. Split DWARF

@@ -77,7 +77,7 @@ Kinds: `reload-in-loop`, `spill-in-loop`, `reload`, `spill`, `call-in-loop`, `he
 `sf-stall`, `sf-trip`, `div`, `fp-div`, `atomic`, `fence`, `serialize`, `tsc`, `syscall`, `pause`,
 `indirect-call`, `indirect-jump`, `call`, `tls`, `stack-protector`, `stack-probe`, `large-frame`,
 `jcc-erratum`, `loop-align`, `avx-sse-mix`, `loop-estimate`; SIMD: `scalar-loop`, `fp-chain`,
-`vector-pressure`, `vector-array`, `shuffle-bound`, `crypto-chain`, `slow-simd-op`, `gather`,
+`pressure-hotspot` (function-wide register pressure: 40+ spills/reloads in loops), `vector-pressure`, `vector-array`, `shuffle-bound`, `crypto-chain`, `slow-simd-op`, `gather`,
 `scatter`, `compress-store`, `horizontal`, `vzeroupper`, `sse-legacy`, `avx512-freq`, `isa`,
 `nt-store`, `direct-store`, `nt-order`.
 

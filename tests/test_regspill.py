@@ -408,3 +408,25 @@ def test_no_vector_spills_covers_vector_arrays(builds, tmp_path):
     rules.write_text('sort64: no-vector-spills\n')
     out = run(builds['heavy'], '--check', '--rules', str(rules), '--no-mca', ok=(1,)).stdout
     assert 'sort64' in out and 'no-vector-spills' in out
+
+
+def test_vzeroupper_only_for_legacy_sse_callees(builds):
+    nvz = model(builds['simd_nvz'], '--no-mca')
+    main = [f['msg'] for f in fn(nvz, 'main')['findings'] if f['kind'] == 'vzeroupper']
+    assert any('sse_sum4' in m for m in main), 'the callee runs legacy SSE: transition'
+    assert not any('stack_chk_fail' in m or 'Unwind_Resume' in m for m in main), 'error paths are not reported'
+    calls = [f['msg'] for f in fn(nvz, 'across_call')['findings'] if f['kind'] == 'vzeroupper']
+    assert not any('ext_scale' in m for m in calls), 'VEX-only callee in the binary: GCC omits vzeroupper too'
+
+
+def test_findings_quote_the_instruction_operand(builds):
+    doc = model(builds['simd'], '--no-mca')
+    f = next(f for f in fn(doc, 'across_call')['findings'] if f['kind'] == 'reload-in-loop')
+    assert f['msg'].split('reloaded from ')[1].split(' inside')[0] in f['asm']
+
+
+def test_pressure_hotspot_summary(builds):
+    doc = model(builds['wl'], '--no-mca')
+    for F in doc['binaries'][0]['functions']:
+        n = sum(1 for f in F['findings'] if f['kind'] in ('reload-in-loop', 'spill-in-loop'))
+        assert ('pressure-hotspot' in kinds(F)) == (n >= 40), F['name']

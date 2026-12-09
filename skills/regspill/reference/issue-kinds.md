@@ -13,6 +13,12 @@ A variable or compiler temporary is loaded from (stored to) its stack slot insid
   ones, narrow scopes, split the loop); pass small structs by value instead of keeping pointers.
 - Ignore: no samples, or the loop runs a handful of times.
 
+## pressure-hotspot
+Function-level summary when a function has 40+ spills/reloads inside loops (typically a huge function
+after inlining, e.g. 64 KB with hundreds of loops). The individual reload issues are symptoms.
+- Try: profile first (only hot loops matter), then PGO (-fprofile-use), noinline/cold on rarely used
+  helpers, split big switches/state machines into functions, narrower scopes.
+
 ## call-in-loop
 A call inside a loop.
 - Confirm: the call target (`<name>`) and whether values around it are spilled (`tmpN`).
@@ -102,9 +108,10 @@ Lake/Tiger Lake with the Downfall (GDS) mitigation; scatters are slow everywhere
 `haddps`/`phaddd` in a loop: 3 uops each. Keep vertical accumulators, reduce once after the loop.
 
 ### vzeroupper / sse-legacy / avx-sse-mix
-Upper halves of ymm0-15/zmm0-15 dirty at a call or return, or legacy (non-VEX) SSE in an AVX binary:
-transition penalties (pre-Skylake) or false dependencies. Compilers add `vzeroupper` themselves;
-these come from hand-written asm, `-mno-vzeroupper`, or code built without `-mavx`.
+Upper halves of ymm0-15/zmm0-15 dirty at a return, or at a call into code that may run legacy
+(non-VEX) SSE (a library call, or a function in the binary that contains legacy SSE), or legacy SSE in
+an AVX binary: transition penalties (pre-Skylake) or false dependencies. Calls into VEX-only code in the
+same binary are fine (GCC omits `vzeroupper` there on purpose) and are not reported.
 
 ### avx512-freq
 512-bit instructions on Skylake-SP/Cascade Lake/Cooper Lake lower the core clock for a while. Only
