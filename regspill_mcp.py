@@ -33,10 +33,12 @@ separate .debug file). Typical flow:
 4. Drill in with asm(binary, function, around=address), variable(...), loops(...), frame(...),
    where_is(binary, address) for an address from a perf report, struct_layout(binary, name).
 5. diff(old, new) to compare two builds; check(binary, rules) for CI-style rules.
-SIMD (x86): loops() shows each loop's vector width and whether it was vectorised; issues include vector register
-pressure, gathers/scatters, serial FP reduction chains, missing vzeroupper, legacy SSE mixed with AVX, and
-512-bit frequency effects; pass mcpu so CPU-specific ones (gathers, compress-store, AVX-512 clocks) are judged
-for the right core.
+SIMD (x86, SSE..AVX2, AES-NI/VAES, PCLMULQDQ/VPCLMULQDQ, MOVDIRI/MOVDIR64B, AVX-512): function_report lists the
+extensions each function uses; loops() shows vector width, vectorised or not, shuffles, AES/CLMUL streams. Issues
+include vector register pressure, arrays of vectors left in memory, serial FP reductions and AES/CLMUL chains,
+shuffle-bound loops, slow ops, gathers/scatters, missing sfence after non-temporal/direct stores, vzeroupper and
+SSE/AVX mixing. Pass mcpu so CPU-specific ones (ISA availability, gathers, compress-store, AVX-512 clocks) are
+judged for the right core.
 Functions can be named by a substring of their demangled name or by an address (0x...)."""
 
 

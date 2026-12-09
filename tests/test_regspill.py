@@ -59,6 +59,8 @@ def builds(tmp_path_factory):
     out['simd'] = cc('simd.cpp', 'simd', '-O3', '-march=x86-64-v3')
     out['simd_nvz'] = cc('simd.cpp', 'simd_nvz', '-O3', '-march=x86-64-v3', '-mno-vzeroupper')
     out['simd_novec'] = cc('simd.cpp', 'simd_novec', '-O3', '-march=x86-64-v3', '-fno-tree-vectorize')
+    out['heavy'] = cc('simd_heavy.cpp', 'simd_heavy', '-O3', '-march=x86-64-v3', '-maes', '-mpclmul', '-mvaes',
+                      '-mvpclmulqdq', '-mmovdiri', '-mmovdir64b', '-std=c++17', '-fopenmp-simd')
     out['dir'] = str(d)
     return out
 
@@ -311,3 +313,69 @@ def test_simd_rules_and_diff(builds, tmp_path):
     assert 'REG ' not in out and 'loop L0' not in out, '--check prints only the verdict'
     d = run(builds['simd'], builds['simd_novec'], '--diff', '--md', '-', '--no-mca').stdout
     assert 'vector_width 256→0' in d and 'new: scalar-loop' in d
+
+
+# ---------------------------------------------------------------- AVX2 / VAES / VPCLMULQDQ / MOVDIRI
+def test_isa_per_function_and_pretty_types(builds):
+    doc = model(builds['heavy'], '--no-mca')
+    assert fn(doc, 'aes_ctr_vaes')['isa'] == ['AVX2', 'VAES']
+    assert 'VPCLMULQDQ' in fn(doc, 'fold256x4')['isa']
+    assert fn(doc, 'ring_doorbells')['isa'] == ['MOVDIRI']
+    assert fn(doc, 'submit_descs')['isa'] == ['MOVDIR64B']
+    assert 'PCLMUL' in fn(doc, 'find_structurals')['isa']
+    assert fn(doc, 'aes_cbc_encrypt')['name'].startswith('aes_cbc_encrypt(__m128i const*')
+    loops = fn(doc, 'submit_descs')['loops']
+    assert not any((L.get('simd') or {}).get('width') == 512 for L in loops), 'movdir64b is not a 512-bit vector op'
+
+
+def test_isa_mismatch_uses_compiler_features(builds):
+    hsw = model(builds['heavy'], '--no-mca', '--mcpu', 'haswell')
+    msgs = {F['name'].split('(')[0]: [f['msg'] for f in F['findings'] if f['kind'] == 'isa']
+            for F in hsw['binaries'][0]['functions']}
+    assert any('VAES' in m for m in msgs['aes_ctr_vaes'])
+    assert any('VPCLMULQDQ' in m for m in msgs['fold256x4'])
+    assert any('MOVDIRI' in m for m in msgs['ring_doorbells'])
+    assert any('MOVDIR64B' in m for m in msgs['submit_descs'])
+    assert not msgs['find_structurals'], 'haswell has PCLMUL and AVX2'
+    icx = model(builds['heavy'], '--no-mca', '--mcpu', 'icelake-server')
+    assert not any(f['kind'] == 'isa' for f in fn(icx, 'aes_ctr_vaes')['findings'])
+    assert any(f['kind'] == 'isa' for f in fn(icx, 'ring_doorbells')['findings']), 'icelake-server has no MOVDIRI'
+
+
+def test_crypto_chains(builds):
+    doc = model(builds['heavy'], '--no-mca')
+    assert 'crypto-chain' in kinds(fn(doc, 'aes_cbc_encrypt'))       # CBC: one block depends on the previous
+    assert 'crypto-chain' in kinds(fn(doc, 'fold128'))
+    assert 'crypto-chain' not in kinds(fn(doc, 'aes_ctr_vaes'))       # 8 independent blocks
+    assert 'crypto-chain' not in kinds(fn(doc, 'fold256x4'))          # 4 folding streams
+    assert fn(doc, 'aes_cbc_encrypt')['loops'][0]['simd']['crypto'] == {'kind': 'aes', 'ops': 10, 'streams': 1}
+
+
+def test_store_ordering(builds):
+    doc = model(builds['heavy'], '--no-mca')
+    assert 'nt-order' in kinds(fn(doc, 'stream_copy('))
+    assert 'nt-order' not in kinds(fn(doc, 'stream_copy_fenced'))
+    assert 'direct-store' in kinds(fn(doc, 'ring_doorbells'))
+    fence = [f for f in fn(doc, 'submit_descs')['findings'] if f['kind'] == 'fence']
+    assert fence and fence[0]['sev'] == 'info', 'a needed sfence after direct stores is not a problem'
+
+
+def test_vector_memory_shapes(builds):
+    doc = model(builds['heavy'], '--no-mca')
+    assert 'vector-array' in kinds(fn(doc, 'sort64'))
+    assert 'vector-pressure' in kinds(fn(doc, 'softmax'))            # spilled constant reloaded in the loop
+    assert 'shuffle-bound' in kinds(fn(doc, 'forces_aos'))           # AoS de-interleaving
+    assert 'fp-chain' not in kinds(fn(doc, 'mandel_row')), 'a recurrence (z = z*z + c) is not a reduction'
+    assert any(f['kind'] == 'slow-simd-op' and 'dpps' in f['msg'] for f in fn(doc, 'dots4')['findings'])
+
+
+def test_isa_rule(builds, tmp_path):
+    rules = tmp_path / 'rules.txt'
+    rules.write_text('aes_ctr_vaes: isa=x86-64-v3\nfind_structurals: isa=haswell\nring_doorbells: isa=no-such-cpu\n'
+                     'stream_copy: no-nt-order\n')
+    out = run(builds['heavy'], '--check', '--rules', str(rules), '--no-mca', ok=(1,)).stdout
+    assert 'aes_ctr_vaes' in out and 'VAES instruction' in out
+    assert 'find_structurals' not in out
+    assert 'isa=no-such-cpu' in out
+    assert 'stream_copy(float*, float const*, unsigned long, int volatile*): no-nt-order' in out
+    assert 'stream_copy_fenced' not in out

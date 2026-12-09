@@ -23,6 +23,7 @@ relative to the CFA (the caller's stack pointer before the call; locals are nega
 | `name`, `short_name`, `linkage_name` | demangled, with template args collapsed, mangled |
 | `file`, `line`, `address`, `size` | declaration and entry point; size covers all code ranges |
 | `compiler` | the CU's `DW_AT_producer` (compiler version and flags) |
+| `isa` | x86 extensions beyond SSE2 the function's instructions need, implied ones dropped (`["AVX2", "FMA", "VAES"]`) |
 | `heat` | `{total, share (% of the binary's), unit, max, bin_total}` or null |
 | `frame` | `{bytes, pages, lines, pushes, leaf, red_zone, canary, layout: [{what, off, size}]}` |
 | `code_ranges` | `[{from, to, section, symbol, cold}]`; `cold` marks a GCC `.cold` part |
@@ -52,9 +53,12 @@ register it was stored from), `at`}].
 **Loop `simd`**: `summary` (one line), `width` (widest vector math in bits, 0 = none), `packed`
 (vector math instructions), `scalar_fp` (scalar FP math), `vector_moves`, `move_width` (when there are
 only vector moves), `vregs` / `vregs_max` (distinct vector registers used / available: 16, or 32 with
-AVX-512), optional `gather`, `scatter`, `lane_crossing`, `horizontal`, `masked`, `vector_stack` and
-`vector_spill_slots` (vector spills: stack slots written from and read back into vector registers in
-the loop), `chain` {`reg`, `ops`, `accumulators`} (a serial FP add/FMA chain carried around the loop).
+AVX-512), optional `gather`, `scatter`, `lane_crossing`, `shuffles` (in-lane shuffles/blends),
+`horizontal`, `masked`, `vector_stack` and `vector_spill_slots` (spilled vectors and spilled invariants
+reloaded in the loop), `vector_array` / `vector_array_var` / `vector_array_size` (a source array of
+vectors loaded and stored through memory), `chain` {`reg`, `ops`, `accumulators`} (a serial FP
+reduction carried around the loop), `crypto` {`kind` ("aes" | "clmul"), `ops`, `streams` (values carried
+from one iteration to the next; 0 = independent blocks)}.
 
 **Issue**: `title`, `kinds` [kind], `sev` ("high" | "medium" | "low" | "info"), `score`, `addrs`,
 `count` (instructions merged), `msgs` [str], `vars`, `depth` (loop depth), `src` (file:line of the
@@ -73,8 +77,9 @@ Kinds: `reload-in-loop`, `spill-in-loop`, `reload`, `spill`, `call-in-loop`, `he
 `sf-stall`, `sf-trip`, `div`, `fp-div`, `atomic`, `fence`, `serialize`, `tsc`, `syscall`, `pause`,
 `indirect-call`, `indirect-jump`, `call`, `tls`, `stack-protector`, `stack-probe`, `large-frame`,
 `jcc-erratum`, `loop-align`, `avx-sse-mix`, `loop-estimate`; SIMD: `scalar-loop`, `fp-chain`,
-`vector-pressure`, `gather`, `scatter`, `compress-store`, `horizontal`, `vzeroupper`, `sse-legacy`,
-`avx512-freq`, `isa`.
+`vector-pressure`, `vector-array`, `shuffle-bound`, `crypto-chain`, `slow-simd-op`, `gather`,
+`scatter`, `compress-store`, `horizontal`, `vzeroupper`, `sse-legacy`, `avx512-freq`, `isa`,
+`nt-store`, `direct-store`, `nt-order`.
 
 **Struct**: `name`, `kind`, `size`, `lines`, `holes`, `tail_padding`, `decl`, `members` [{`name`,
 `off`, `size`, `type`, `bits`, `hole_before`, `line`, `crosses_line`}].

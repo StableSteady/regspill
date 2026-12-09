@@ -105,14 +105,25 @@ paste back a function summary).
   spill/reload, 16/16 vector regs`, `scalar FP (8 ops), not vectorised`, or `vector moves only`
   (copies, not math). Compare that with what the user intended (intrinsics width, `-march`).
 - Always pass `--mcpu` for vector code: gather/scatter cost, compress-store (very slow on Zen 4),
-  AVX-512 clock effects (Skylake-SP family only) and whether the CPU has the ISA at all (`isa`
-  finding: SIGILL risk unless behind runtime dispatch) depend on it.
+  AVX-512 clock effects (Skylake-SP family only) and whether the CPU has the ISA at all depend on it.
+  Each function lists the extensions it uses (`ISA: AVX2, FMA, VAES`); an `isa` finding means the
+  target's `-march` (as the installed clang/gcc defines it) lacks one: SIGILL unless the code sits
+  behind runtime dispatch. Note compilers' `-march=haswell` has no AES although many Haswells do.
 - Typical SIMD findings and their first fixes: `vector-pressure` (more live vectors than 16 ymm /
   32 zmm, or vectors kept across a call: SysV has no callee-saved vector registers) → fewer
   accumulators/unrolling, broadcast constants from memory, inline or hoist the call; `fp-chain`
   (one accumulator, latency-bound) → several accumulators; `scalar-loop` → ask the compiler why
   (`-fopt-info-vec-missed`), usually FP reassociation, aliasing (`__restrict`) or a call; `gather` →
-  SoA layout or load+permute. Details: [reference/issue-kinds.md](reference/issue-kinds.md).
+  SoA layout or load+permute; `shuffle-bound` → usually an AoS layout being de-interleaved;
+  `vector-array` → an array of vectors indexed at run time stays in memory: fully unroll;
+  `crypto-chain` → AES/CLMUL state carried in 1-2 registers (CBC, single-lane CRC fold): interleave
+  4-8 independent blocks/lanes; `nt-order` → `_mm_sfence()` before publishing non-temporal or
+  MOVDIRI/MOVDIR64B stores. Details: [reference/issue-kinds.md](reference/issue-kinds.md).
+- Loop lines also say `40 AES rounds on independent blocks` vs `10 AES rounds on 1 carried stream`:
+  only carried state is serial. Register reuse alone (Clang running 4 CTR blocks through one ymm)
+  is not; out-of-order execution overlaps the blocks.
+- llvm-mca treats non-temporal and direct stores as ordinary stores and ignores gather microcode
+  mitigations: measure those loops instead (back-to-back MOVDIRI can cost hundreds of cycles each).
 - Not visible in the binary, so say so and suggest measuring when it may matter: denormals (FP
   assists: `perf list | grep -i assist`, fix with FTZ/DAZ in MXCSR if precision allows), cache-line
   splits of unaligned vector loads, 4K aliasing, memory bandwidth limits. llvm-mca assumes L1 hits:

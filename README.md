@@ -19,13 +19,19 @@ build-id or `.gnu_debuglink`), disassembles each function, and reports:
 - **Latency hazards**: division, atomics, fences, indirect / PLT / heavy calls (allocation, I/O,
   locks, TLS helpers, `memcpy`), store-forwarding stalls and round trips, Intel JCC-erratum
   branches, stack probes, stack protector, large frames.
-- **SIMD** (x86): per loop, the vector width actually used, vector vs scalar FP math, vector
-  registers in use, gathers/scatters, lane-crossing and horizontal shuffles, masked ops. Findings
-  for loops that were not vectorised, serial FP reduction chains, vector register pressure and
-  vectors spilled around calls, gathers/scatters and compress-stores on cores where they are slow,
-  missing `vzeroupper`, legacy SSE mixed with AVX, AVX-512 clock effects on Skylake-SP, and
-  instructions the target CPU (`--mcpu`) cannot run. `__m256`/`__m512` variables are shown in
-  `ymm`/`zmm` registers.
+- **SIMD** (x86, SSE through AVX2, plus AES-NI/VAES, PCLMULQDQ/VPCLMULQDQ, MOVDIRI/MOVDIR64B, and
+  AVX-512): per loop, the vector width actually used, vector vs scalar FP math, vector registers in
+  use, shuffles (lane-crossing and in-lane), gathers/scatters, masked ops, AES/CLMUL work and how many
+  independent streams carry it. Findings for loops that were not vectorised, serial FP reductions,
+  AES/CLMUL chains (CBC-style), vector register pressure and vectors spilled around calls, arrays
+  of vectors left in memory, shuffle-bound loops (AoS layouts), slow ops (`dpps`, `pcmpistri`,
+  `vpmulld`, AVX2 masked stores on AMD), gathers/scatters/compress-stores where they are slow,
+  non-temporal and MOVDIRI/MOVDIR64B stores and a missing `sfence` before publishing them, missing
+  `vzeroupper`, legacy SSE mixed with AVX, AVX-512 clock effects on Skylake-SP. Each function lists
+  the extensions it uses (AVX2, FMA, VAES, MOVDIRI, BMI2, ...), and instructions the target CPU
+  (`--mcpu`, features taken from the installed clang/gcc) does not have are flagged. `__m256`
+  variables are shown in `ymm` registers, and signatures say `__m128i` rather than
+  `long long __vector(2)`.
 - **Stack frame layout** and **struct layouts** (holes, padding, cache lines), cold split parts.
 - **Diff** of two builds per function and source line, and **CI rules** checked from source
   comments.
@@ -88,6 +94,8 @@ exists at all depend on it. Loop lines read like
 ```
 // regspill: vectorized, min-vector-width=256, no-vector-spills, no-fp-chains, no-avx-sse-mix
 // regspill: max-vector-width=256        (no zmm, e.g. to avoid AVX-512 clock effects)
+// regspill: isa=x86-64-v3               (nothing beyond what -march=x86-64-v3 has: no VAES/MOVDIRI/...)
+// regspill: no-crypto-chains, no-nt-order
 ```
 
 `--diff` reports lost vectorisation (`vector_width 256→0`, `new: scalar-loop`) between builds.
@@ -99,7 +107,11 @@ pressure, struct by value, reload before a loop). `examples/workload.cpp` is a b
 Dijkstra, sort, an LZ77 compressor, a 4-lane hash) annotated with `// regspill:` rules.
 `examples/simd.cpp` covers SIMD: AVX2 and AVX-512 intrinsics, a register-starved micro-kernel,
 vectors live across a call, auto-vectorised and strict-FP loops, gathers, compress-store, lane
-crossing and legacy SSE (`g++ -O3 -g -march=x86-64-v3`).
+crossing and legacy SSE (`g++ -O3 -g -march=x86-64-v3`). `examples/simd_heavy.cpp` has realistic
+kernels: a simdjson-style byte classifier, base64, an in-register bitonic sort, softmax with a
+polynomial exp, AoS vs SoA n-body, an FIR filter, `std::experimental::simd`, AES-CBC (AES-NI) vs
+AES-CTR (VAES), CRC-style folding with PCLMULQDQ vs VPCLMULQDQ, MOVDIRI doorbells, MOVDIR64B
+descriptors and streaming stores (build line at the top of the file).
 
 ## Tests
 

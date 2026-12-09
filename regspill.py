@@ -888,9 +888,20 @@ def demangle_all(names):
     try:
         out = subprocess.run([exe], input='\n'.join(names), capture_output=True,
                              text=True, timeout=30).stdout.splitlines()
-        return dict(zip(names, out)) if len(out) == len(names) else {}
+        return {n: pretty_vector_types(o) for n, o in zip(names, out)} if len(out) == len(names) else {}
     except Exception:
         return {}
+
+
+_VEC_TYPE_NAMES = {('long long', 2): '__m128i', ('long long', 4): '__m256i', ('long long', 8): '__m512i',
+                   ('float', 4): '__m128', ('float', 8): '__m256', ('float', 16): '__m512',
+                   ('double', 2): '__m128d', ('double', 4): '__m256d', ('double', 8): '__m512d'}
+
+
+def pretty_vector_types(name):
+    """c++filt spells __m256i as `long long __vector(4)`: use the intrinsic type names."""
+    return re.sub(r'(long long|float|double) __vector\((\d+)\)',
+                  lambda m: _VEC_TYPE_NAMES.get((m.group(1), int(m.group(2))), m.group(0)), name)
 
 
 SYSTEM_PREFIXES = ('/usr/', '/opt/', '/Library/', '/Applications/Xcode')
@@ -1600,7 +1611,11 @@ def find_hazards(machine, objs, cfg, memops, call_names, sm, pretty=None, jcc='u
             elif mn == 'lfence':
                 add('fence', 'medium', 'lfence: stops later instructions from starting early')
             elif mn == 'sfence':
-                add('fence', 'low', 'sfence: orders stores')
+                if any(_WEAK_STORE.match(objs[j].mnemonic) for j in range(k)):
+                    add('fence', 'info', 'sfence: orders the earlier non-temporal/direct stores before later '
+                        'stores (needed before publishing them)')
+                else:
+                    add('fence', 'low', 'sfence: orders stores')
             if mn in ('cpuid', 'serialize'):
                 add('serialize', 'high', f'{mn}: fully serialising, hundreds of cycles')
             if mn in ('rdtsc', 'rdtscp', 'rdpmc'):
@@ -1717,6 +1732,8 @@ _XLANE = re.compile(r'^v(?:perm(?:2f128|2i128|d|ps|q|pd|w|b|t2\w+|i2\w+)|pbroadc
                     r'insert[fi](?:128|32x4|64x2|32x8|64x4)|extract[fi](?:128|32x4|64x2|32x8|64x4)|'
                     r'shuf[fi](?:32x4|64x2)|pcompress[bwdq]|compressp[sd]|pexpand[bwdq]|expandp[sd])$')
 _FP_ACC = re.compile(r'^v?(add|sub|mul|min|max|f(?:n)?m(?:add|sub)\d{3})(?:ps|pd|ss|sd|ph|sh)$')
+_INLANE_SHUF = re.compile(r'^v?(?:shufp[sd]|unpck[lh]p[sd]|pshuf[bdhlw]w?|palignr|permilp[sd]|insertps|movhlps|'
+                          r'movlhps|pack[su]s\w+|punpck\w+|pslldq|psrldq|blendp[sd]|pblend[wd]|blendvp[sd]|pblendvb)$')
 _HORIZ = re.compile(r'^v?p?h(?:add|sub)(?:ps|pd|w|d|sw)$')
 _COMPRESS = re.compile(r'^v(?:pcompress[bwdq]|compressp[sd])$')
 AVX512_FREQ_CPUS = {'skylake-avx512', 'cascadelake', 'cooperlake'}
@@ -1740,11 +1757,123 @@ _AVX_FLAGS = re.compile(r'-mavx|-march=\S*(?:haswell|broadwell|skylake|cannonlak
                         r'arrowlake|lunarlake|rocketlake|znver|x86-64-v[34]|bdver|btver2|sierraforest|grandridge)')
 
 
+_WEAK_STORE = re.compile(r'^(?:v?movnt(?:ps|pd|dq|i)|movnti|movntq|movntsd|movntss|v?maskmovdqu|movdiri|movdir64b)$')
+_FENCE_INSN = re.compile(r'^(?:sfence|mfence|serialize|cpuid|xchg|lock\b.*|lock .*)$')
+_CRYPTO = re.compile(r'^v?(aes(?:enc|dec)(?:last)?|pclmul\w*qdq)$')
+_FEAT_CACHE = {}
+FEATURE_NAMES = {'AVX512F': 'AVX-512', 'VPCLMULQDQ': 'VPCLMULQDQ', 'SSE4_2': 'SSE4.2', 'SSE4_1': 'SSE4.1',
+                 'AVXVNNI': 'AVX-VNNI'}
+
+
+def insn_feature(mn, ops):
+    """The instruction-set extension one x86 instruction needs (compiler macro name without underscores,
+    e.g. 'AVX2', 'VAES', 'MOVDIRI'), or None for baseline x86-64 (SSE2)."""
+    regs = _VREG.findall(ops)
+    wide = any(r[0] in 'yz' for r in regs)
+    if any(r[0] == 'z' for r in regs) or '{k' in ops or re.match(r'^k(?:mov|and|or|xor|not|shift|test|unpck|add)', mn) \
+            or any(int(n) >= 16 for _, n in regs):
+        return 'AVX512F'
+    m = _CRYPTO.match(mn)
+    if m:
+        if m.group(1).startswith('aes'):
+            return 'VAES' if wide else 'AES'
+        return 'VPCLMULQDQ' if wide else 'PCLMUL'
+    if mn in ('aesimc', 'vaesimc', 'aeskeygenassist', 'vaeskeygenassist'):
+        return 'AES'
+    simple = {'movdiri': 'MOVDIRI', 'movdir64b': 'MOVDIR64B', 'popcnt': 'POPCNT', 'lzcnt': 'LZCNT',
+              'tzcnt': 'BMI', 'andn': 'BMI', 'bextr': 'BMI', 'blsi': 'BMI', 'blsmsk': 'BMI', 'blsr': 'BMI',
+              'bzhi': 'BMI2', 'pdep': 'BMI2', 'pext': 'BMI2', 'mulx': 'BMI2', 'rorx': 'BMI2', 'sarx': 'BMI2',
+              'shlx': 'BMI2', 'shrx': 'BMI2', 'adcx': 'ADX', 'adox': 'ADX', 'movbe': 'MOVBE', 'crc32': 'SSE4_2',
+              'tpause': 'WAITPKG', 'umwait': 'WAITPKG', 'umonitor': 'WAITPKG', 'serialize': 'SERIALIZE',
+              'clwb': 'CLWB', 'clflushopt': 'CLFLUSHOPT', 'rdseed': 'RDSEED', 'rdrand': 'RDRND',
+              'vcvtph2ps': 'F16C', 'vcvtps2ph': 'F16C', 'enqcmd': 'ENQCMD', 'enqcmds': 'ENQCMD'}
+    if mn in simple:
+        return simple[mn]
+    if mn.startswith(('sha1', 'sha256')) or mn.startswith(('vsha1', 'vsha256')):
+        return 'SHA'
+    if 'gf2p8' in mn:
+        return 'GFNI'
+    if re.match(r'^vf(?:n)?m(?:add|sub)|^vfmaddsub|^vfmsubadd', mn):
+        return 'FMA'
+    if mn in ('vpdpbusd', 'vpdpbusds', 'vpdpwssd', 'vpdpwssds'):
+        return 'AVXVNNI'
+    if re.match(r'^v?pcmp[ei]str[im]$', mn):
+        return 'SSE4_2'
+    if not mn.startswith('v') or not regs and 'ymmword' not in ops and 'xmmword' not in ops:
+        return None
+    if _GATHER.match(mn) or re.match(r'^v(?:perm2i128|inserti128|extracti128|pbroadcast|broadcasti128|permd|permq|'
+                                     r'permpd|permps|ps[lr][la]vd|ps[lr]lvq|psravd|pmaskmov|pblendd)', mn):
+        return 'AVX2'
+    if mn in ('vbroadcastss', 'vbroadcastsd') and len(regs) == 2:
+        return 'AVX2'                                   # broadcast from a register
+    if mn.startswith('vp') and wide:
+        return 'AVX2'                                   # 256-bit integer
+    return 'AVX'
+
+
+def cpu_features(cpu):
+    """Instruction-set extensions of -march=cpu as the installed compiler defines it (Clang first, then GCC),
+    as a set of macro names ('AVX2', 'VAES', ...); None if no compiler knows the CPU."""
+    if not cpu:
+        return None
+    if cpu not in _FEAT_CACHE:
+        _FEAT_CACHE[cpu] = None
+        for cc in ('clang', 'gcc', 'cc'):
+            exe = shutil.which(cc)
+            if not exe:
+                continue
+            try:
+                r = subprocess.run([exe, f'-march={cpu}', '-E', '-dM', '-x', 'c', os.devnull],
+                                   capture_output=True, text=True, timeout=20)
+            except Exception:
+                continue
+            if r.returncode == 0:
+                f = set(re.findall(r'#define __([A-Z0-9_]+)__ 1\b', r.stdout))
+                _FEAT_CACHE[cpu] = (f | {'SSE4_2'} if 'SSE4_2' in f else f, os.path.basename(exe))
+                break
+    return _FEAT_CACHE[cpu]
+
+
+def function_isa(objs):
+    """Extensions used by a function -> {feature: first instruction index}."""
+    out = {}
+    for k, o in enumerate(objs):
+        f = insn_feature(o.mnemonic, o.op_str)
+        if f and f not in out:
+            out[f] = k
+    return out
+
+
+FEATURE_ORDER = ['AVX512F', 'AVX2', 'FMA', 'AVX', 'F16C', 'AVXVNNI', 'VAES', 'AES', 'VPCLMULQDQ', 'PCLMUL', 'SHA',
+                 'GFNI', 'SSE4_2', 'POPCNT', 'LZCNT', 'BMI', 'BMI2', 'ADX', 'MOVBE', 'MOVDIRI', 'MOVDIR64B', 'ENQCMD',
+                 'WAITPKG', 'SERIALIZE', 'CLWB', 'CLFLUSHOPT', 'RDRND', 'RDSEED']
+
+
+_IMPLIES = {'AVX512F': {'AVX2', 'AVX', 'FMA', 'F16C'}, 'AVX2': {'AVX'}, 'FMA': {'AVX'}, 'VAES': {'AES'},
+            'VPCLMULQDQ': {'PCLMUL'}}
+
+
+def implied_away(fs):
+    """Drop extensions implied by others in the set (AVX when AVX2 is there), for display."""
+    fs = set(fs)
+    return {f for f in fs if not any(f in _IMPLIES.get(g, ()) for g in fs if g != f)}
+
+
+def sorted_features(fs):
+    return sorted(fs, key=lambda f: (FEATURE_ORDER.index(f) if f in FEATURE_ORDER else 99, f))
+
+
+def feature_label(f):
+    return FEATURE_NAMES.get(f, f.replace('_', '.'))
+
+
 def simd_class(mn, ops, mops):
     """-> None (no vector work) or (kind, bits): kind in 'packed', 'sfp' (scalar FP math), 'scalar' (scalar
     moves/conversions in vector registers), 'mask', 'zeroupper'; bits = widest vector register or operand."""
     if mn in ('vzeroupper', 'vzeroall'):
         return ('zeroupper', 0)
+    if mn in ('movdiri', 'movdir64b', 'enqcmd', 'enqcmds'):
+        return None
     regs = _VREG.findall(ops)
     mw = max((m.width for m in mops if m.width and m.width >= 16), default=0)
     if not regs and not mw:
@@ -1762,7 +1891,48 @@ _VMOVE = re.compile(r'^v?(?:mov(?:aps|apd|ups|upd|dqa|dqu|dqa32|dqa64|dqu8|dqu16
 _ZERO_IDIOM = re.compile(r'^v?p?xor(?:ps|pd|d|q)?$|^v?pxor[dq]?$')
 
 
-def loop_simd(objs, memops, ks):
+def _vreads_writes(o):
+    """Vector register numbers an instruction reads and writes (by operand position; Intel syntax)."""
+    ops = [x.strip() for x in o.op_str.split(',')]
+    reads, writes = set(), set()
+    if not ops or not ops[0]:
+        return reads, writes
+    m0 = _VREG.fullmatch(ops[0].split(' {')[0])
+    for x in ops[1:]:
+        for _, n in _VREG.findall(x):
+            reads.add(int(n))
+    if m0:
+        writes.add(int(m0.group(2)))
+        mn = o.mnemonic
+        two_op = len(ops) == 2 and not mn.startswith('v') and not re.match(r'^(?:mov|cvt|pmov|ptest|u?comi)', mn)
+        if two_op or re.match(r'^vf(?:n)?m(?:add|sub)|^vfmaddsub|^vfmsubadd|^vp(?:dpbusd|dpwssd)|^vpermt2|^vpternlog', mn) \
+                or ' {k' in ops[0]:
+            reads.add(int(m0.group(2)))       # read-modify-write destination
+    elif '[' in ops[0]:
+        for _, n in _VREG.findall(ops[0]):
+            reads.add(int(n))
+    return reads, writes
+
+
+def carried_vregs(objs, ks, hdr):
+    """Vector registers whose value flows from one iteration into the next: in body order from the
+    header, the first access is a read and the loop also writes them."""
+    order = sorted(ks, key=lambda k: objs[k].address)
+    if hdr in order:
+        i = order.index(hdr)
+        order = order[i:] + order[:i]
+    first, written = {}, set()
+    for k in order:
+        r, w = _vreads_writes(objs[k])
+        for n in r:
+            first.setdefault(n, 'r')
+        for n in w:
+            first.setdefault(n, 'w')
+            written.add(n)
+    return {n for n, a in first.items() if a == 'r' and n in written}
+
+
+def loop_simd(objs, memops, ks, hdr=None):
     """Vector profile of a loop: SIMD width and math, scalar FP math, gathers, vector spills ... -> dict or None."""
     c = defaultdict(int)
     vregs = set()
@@ -1798,6 +1968,8 @@ def loop_simd(objs, memops, ks):
             c['lane_crossing'] += 1
         if _HORIZ.match(mn):
             c['horizontal'] += 1
+        if _INLANE_SHUF.match(mn) and kind == 'packed':
+            c['shuffles'] += 1
         if '{k' in o.op_str:
             c['masked'] += 1
         # vector values going to / coming from stack slots (spills of vectors)
@@ -1822,8 +1994,44 @@ def loop_simd(objs, memops, ks):
             names[rn] = ops[0]
         elif not re.match(r'^v?(?:cmp|u?comi|ptest|test)', o.mnemonic):
             other_def.add(rn)
+    for k in ks:          # a reduction's accumulator is only read by its own adds (a recurrence like z = z*z + c is not)
+        o = objs[k]
+        m = _FP_ACC.match(o.mnemonic)
+        ops = [x.strip() for x in o.op_str.split(',')]
+        is_acc = m and ops and _VREG.fullmatch(ops[0]) and int(_VREG.fullmatch(ops[0]).group(2)) in acc
+        if is_acc:
+            srcs = ops[1:]
+            if len(ops) >= 3 and ops[0] in ops[1:3]:
+                srcs = [x for x in ops[1:] if x != ops[0]][:len(ops) - 2]
+            reads = {int(n) for x in srcs for _, n in _VREG.findall(x)}
+        else:
+            reads = _vreads_writes(o)[0]
+        for rn in reads:
+            other_def.add(rn) if rn in acc else None
     for rn in other_def:
         acc.pop(rn, None)
+    # crypto chains: AES rounds / carry-less multiplies whose state is carried in only one or two registers
+    written = set()
+    for k in ks:
+        ops = [x.strip() for x in objs[k].op_str.split(',')]
+        m0 = _VREG.fullmatch(ops[0]) if ops else None
+        if m0:
+            written.add(int(m0.group(2)))
+    carried = carried_vregs(objs, ks, hdr if hdr is not None else min(ks, key=lambda k: objs[k].address))
+    crypto_ops, states, ckind = 0, set(), None
+    for k in ks:
+        o = objs[k]
+        m = _CRYPTO.match(o.mnemonic)
+        if not m:
+            continue
+        crypto_ops += 1
+        ckind = ckind or ('aes' if m.group(1).startswith('aes') else 'clmul')
+        ops = [x.strip() for x in o.op_str.split(',')]
+        srcs = ops[1:3] if len(ops) >= 3 else ops[:2]
+        for x in srcs:
+            mm = _VREG.fullmatch(x)
+            if mm and int(mm.group(2)) in carried:
+                states.add(int(mm.group(2)))      # state carried from the previous iteration
     spill_slots = set(st_slots) & set(ld_slots)
     if not c and not vregs:
         return None
@@ -1832,7 +2040,7 @@ def loop_simd(objs, memops, ks):
            'vregs_max': 32 if (width == 512 or c['masked'] or any(n >= 16 for n in vregs)) else 16}
     if move_width and not width:
         out['move_width'] = move_width
-    for key in ('gather', 'scatter', 'lane_crossing', 'horizontal', 'masked'):
+    for key in ('gather', 'scatter', 'lane_crossing', 'shuffles', 'horizontal', 'masked'):
         if c[key]:
             out[key] = c[key]
     if spill_slots:
@@ -1842,6 +2050,9 @@ def loop_simd(objs, memops, ks):
         rn, cnt = max(acc.items(), key=lambda t: t[1])
         if cnt >= 2:
             out['chain'] = {'reg': names[rn], 'ops': cnt, 'accumulators': len(acc)}
+    if crypto_ops:
+        out['crypto'] = {'kind': ckind, 'ops': crypto_ops, 'streams': len(states)}   # streams = carried states
+    out['_st'], out['_ld'] = dict(st_slots), dict(ld_slots)
     out['summary'] = simd_summary(out)
     return out
 
@@ -1859,9 +2070,16 @@ def simd_summary(v):
     else:
         s = f'{v["width"]}-bit SIMD ({v["packed"]} vector op{"s" if v["packed"] != 1 else ""}' + \
             (f', {v["scalar_fp"]} scalar FP' if v['scalar_fp'] else '') + ')'
+    if v.get('crypto'):
+        cr = v['crypto']
+        s += f', {cr["ops"]} {("AES round" + ("s" if cr["ops"] != 1 else "")) if cr["kind"] == "aes" else ("carry-less multipl" + ("ies" if cr["ops"] != 1 else "y"))} ' + \
+             (f'on {cr["streams"]} carried stream{"s" if cr["streams"] != 1 else ""}' if cr['streams'] else
+              'on independent blocks')
     extra = [f'{v[k]} {lbl}' for k, lbl in (('gather', 'gather'), ('scatter', 'scatter'),
-                                            ('lane_crossing', 'lane-crossing'), ('horizontal', 'horizontal'),
-                                            ('masked', 'masked'), ('vector_stack', 'vector spill/reload'))
+                                            ('lane_crossing', 'lane-crossing'), ('shuffles', 'in-lane shuffle/blend'),
+                                            ('horizontal', 'horizontal'),
+                                            ('masked', 'masked'), ('vector_stack', 'vector spill/reload'),
+                                            ('vector_array', 'vector array accesses'))
              if v.get(k)]
     regs = f', {v["vregs"]}/{v["vregs_max"]} vector regs' if v['vregs'] and v['packed'] else ''
     return s + (', ' + ', '.join(extra) if extra else '') + regs
@@ -1873,8 +2091,6 @@ def simd_hazards(objs, cfg, memops, call_names, pretty, cpu, binary_avx, returns
     n = len(objs)
     cpu = (cpu or '').lower()
     cls = [simd_class(o.mnemonic, o.op_str, memops[k]) for k, o in enumerate(objs)]
-    if not any(cls):
-        return out
 
     def add(k, kd, sev, msg):
         out.append({'k': k, 'kind': kd, 'sev': sev, 'msg': msg})
@@ -1898,14 +2114,22 @@ def simd_hazards(objs, cfg, memops, call_names, pretty, cpu, binary_avx, returns
         elif _HORIZ.match(mn) and cfg.depth[k]:
             add(k, 'horizontal', 'low', f'{mn}: horizontal add/sub is 3 uops (2 shuffles + 1 add) in a loop')
     # code the target CPU cannot run
-    if cpu in NO_AVX512_CPUS:
-        k5 = next((k for k, o in enumerate(objs) if cls[k] and (cls[k][0] == 'mask' or 'zmm' in o.op_str or
+    feats = cpu_features(cpu)
+    if feats is not None:
+        have, compiler = feats
+        for f, k in function_isa(objs).items():
+            if f not in have:
+                add(k, 'isa', 'medium', f'{feature_label(f)} instruction `{objs[k].mnemonic} {objs[k].op_str}`, but '
+                    f'-march={cpu} (as {compiler} defines it) has no {feature_label(f)}: it faults (SIGILL) on such a '
+                    'CPU unless this code is only reached behind a run-time CPU check')
+    elif cpu in NO_AVX512_CPUS:
+        k5 = next((k for k, o in enumerate(objs) if cls[k] and (cls[k][0] == 'mask' or re.search(r'\bzmm\d', o.op_str) or
                                                                  '{k' in o.op_str or re.search(r'[xy]mm(1[6-9]|2\d|3[01])\b', o.op_str))), None)
         if k5 is not None:
             add(k5, 'isa', 'medium', f'AVX-512 instruction `{objs[k5].mnemonic} {objs[k5].op_str}` but the target '
                 f'CPU ({cpu}) has no AVX-512: it faults (SIGILL) there unless this code is only reached behind a '
                 'run-time CPU check')
-    if cpu in NO_AVX2_CPUS:
+    if feats is None and cpu in NO_AVX2_CPUS:
         k2 = next((k for k, o in enumerate(objs) if cls[k] and cls[k][0] == 'packed' and (
             (o.mnemonic.startswith('vp') and 'ymm' in o.op_str) or o.mnemonic.startswith(('vfmadd', 'vfmsub', 'vfnm'))
             or _GATHER.match(o.mnemonic))), None)
@@ -1913,7 +2137,8 @@ def simd_hazards(objs, cfg, memops, call_names, pretty, cpu, binary_avx, returns
             add(k2, 'isa', 'medium', f'AVX2/FMA instruction `{objs[k2].mnemonic}` but the target CPU ({cpu}) lacks '
                 'AVX2/FMA: it faults (SIGILL) there unless only reached behind a run-time CPU check')
     # 512-bit frequency licence on Skylake-SP family
-    kz = next((k for k, o in enumerate(objs) if 'zmm' in o.op_str and cls[k] and cls[k][0] == 'packed'), None)
+    kz = next((k for k, o in enumerate(objs) if re.search(r'\bzmm\d', o.op_str) and cls[k] and cls[k][0] == 'packed'),
+              None)
     if kz is not None and (not cpu or cpu in AVX512_FREQ_CPUS):
         add(kz, 'avx512-freq', 'low' if cpu else 'info',
             '512-bit instructions: on Skylake-SP/Cascade Lake/Cooper Lake sustained 512-bit work lowers the core '
@@ -1922,7 +2147,7 @@ def simd_hazards(objs, cfg, memops, call_names, pretty, cpu, binary_avx, returns
     # dirty upper halves (ymm0-15 / zmm0-15) reaching a call or return without vzeroupper
     dirty_in = [None] * n
     dirty_in[0] = False
-    work = [0]
+    work = [0] if any(re.search(r'\b[yz]mm\d', o.op_str) for o in objs) else []
     while work:
         k = work.pop()
         d = dirty_in[k]
@@ -1961,6 +2186,70 @@ def simd_hazards(objs, cfg, memops, call_names, pretty, cpu, binary_avx, returns
         add(k, 'vzeroupper', 'medium', f'{what} with the upper halves of ymm/zmm registers dirty (no vzeroupper on '
             'some path): legacy SSE code after it pays a state transition (pre-Skylake) or false dependencies '
             '(Skylake and later)')
+    # slow vector instructions in loops
+    for k, o in enumerate(objs):
+        mn = o.mnemonic
+        if not cfg.depth[k]:
+            continue
+        if re.match(r'^v?dpp[sd]$', mn):
+            add(k, 'slow-simd-op', 'low', f'{mn}: dot-product instruction is 4+ uops with ~11-13 cycle latency; '
+                'multiplies plus vertical adds (reduce once after the loop) are usually faster')
+        elif re.match(r'^v?pcmp[ei]str[im]$', mn):
+            add(k, 'slow-simd-op', 'low', f'{mn}: SSE4.2 string compare is several uops with ~10+ cycle latency; '
+                'vpcmpeqb + vpmovmskb over 32 bytes (AVX2) is usually faster')
+        elif re.match(r'^v?pmulld$', mn):
+            add(k, 'slow-simd-op', 'info', f'{mn}: 32-bit multiply is 2 uops with ~10-cycle latency on Intel '
+                '(vpmuludq / vpmullw are about half)')
+        elif re.match(r'^v(?:p)?maskmov[dqps]+$', mn) and any(m.write for m in memops[k]):
+            amd = cpu.startswith('znver')
+            add(k, 'slow-simd-op', 'low' if amd else 'info',
+                f'{mn} store: AVX2 masked stores are slow on AMD Zen (many uops)' +
+                ('' if amd else ' (fine on recent Intel)') + '; for a loop tail, an overlapping unaligned store '
+                'of the last full vector is often cheaper')
+    # non-temporal / direct stores and the fence that must follow them before publishing
+    weak = [k for k, o in enumerate(objs) if _WEAK_STORE.match(o.mnemonic)]
+    if weak:
+        k0 = weak[0]
+        mn0 = objs[k0].mnemonic
+        if mn0.startswith('movdir'):
+            add(k0, 'direct-store', 'info', f'{mn0}: direct store, bypasses the caches (write-combining'
+                + (', one atomic 64-byte write' if mn0 == 'movdir64b' else '') + '); meant for device doorbells/'
+                'portals; weakly ordered against other stores. Each one is a separate uncached write: back to back, '
+                'they can cost hundreds of cycles each, which llvm-mca does not model')
+        else:
+            add(k0, 'nt-store', 'info', f'{mn0}: non-temporal store bypasses the cache: right for large write-once '
+                'buffers, costly if the data is read again soon (it comes back from memory); weakly ordered')
+        weak_loops = {cfg.loop_of[k] for k in weak if cfg.loop_of[k] is not None}
+        pend = [False] * n
+        work = list(weak)
+        for k in weak:
+            pend[k] = True
+        seen_out = [False] * n
+        while work:
+            k = work.pop()
+            for t in cfg.succ[k]:
+                if t is None or t >= n:
+                    continue
+                o = objs[t]
+                clears = _FENCE_INSN.match(o.mnemonic) and (o.mnemonic != 'xchg' or memops[t]) or \
+                    cfg.kind[t] in ('call', 'icall')
+                if not seen_out[t]:
+                    seen_out[t] = True
+                    pend[t] = True
+                    if not clears:
+                        work.append(t)
+        flagged = False
+        for k, o in enumerate(objs):
+            if flagged or not pend[k] or _WEAK_STORE.match(o.mnemonic) or o.mnemonic.startswith(('push', 'call')):
+                continue
+            if _FENCE_INSN.match(o.mnemonic):
+                continue
+            if any(m.write and m.cfa is None and m.cfa_idx is None for m in memops[k]) and \
+                    cfg.loop_of[k] not in weak_loops:
+                add(k, 'nt-order', 'medium', f'plain store after the {objs[k0].mnemonic} store(s) at '
+                    f'0x{objs[k0].address:x} with no sfence in between: other cores can see this store first. If it '
+                    'publishes the data (a ready flag, a ring tail), put _mm_sfence() before it')
+                flagged = True
     # legacy (non-VEX) SSE in a binary that uses AVX
     if binary_avx and not any(c and c[1] >= 256 for c in cls if c):
         k = next((k for k, o in enumerate(objs) if cls[k] and cls[k][0] != 'zeroupper' and
@@ -1989,9 +2278,30 @@ def loop_simd_findings(loops, cfg, any_vectorised, has_calls_in):
         ch = v.get('chain')
         if L['inner'] and ch:
             out.append({'k': k, 'kind': 'fp-chain', 'sev': 'low', 'loop': L['id'],
-                        'msg': f'{ch["ops"]} floating-point add/FMA operations per iteration accumulate into '
+                        'msg': f'{ch["ops"]} floating-point add/FMA/min/max operations per iteration accumulate into '
                                f'{ch["reg"]}: one serial dependency chain, so the loop runs at ~{ch["ops"]} x the '
-                               f'add latency (~3-4 cycles) per iteration instead of at throughput'})
+                               f'add latency (~3-4 cycles) per iteration instead of at throughput' +
+                               (f' ({ch["accumulators"]} accumulators in total; keeping two FMA/add units busy at '
+                                f'4-cycle latency takes ~8)' if ch['accumulators'] > 1 else '')})
+        cr = v.get('crypto')
+        if L['inner'] and cr and cr['ops'] >= 2 and 1 <= cr['streams'] <= 2:
+            lat = 'aesenc/aesdec ~3-4 cycles' if cr['kind'] == 'aes' else 'pclmulqdq ~3-7 cycles'
+            out.append({'k': k, 'kind': 'crypto-chain', 'sev': 'medium', 'loop': L['id'],
+                        'msg': f'{cr["ops"]} {"AES rounds" if cr["kind"] == "aes" else "carry-less multiplies"} per '
+                               f'iteration all work on {"one value" if cr["streams"] <= 1 else "two values"} carried around the loop: each '
+                               f'waits for the previous one ({lat} latency), so the units sit mostly idle'})
+        shuf = v.get('shuffles', 0) + v.get('lane_crossing', 0)
+        if L['inner'] and v['packed'] and shuf >= 8 and shuf * 10 >= v['packed'] * 4:
+            out.append({'k': k, 'kind': 'shuffle-bound', 'sev': 'low', 'loop': L['id'],
+                        'msg': f'{shuf} of {v["packed"]} vector ops are shuffles/permutes/blends'
+                               f' ({v.get("lane_crossing", 0)} lane-crossing): Intel cores run most of them on one port '
+                               '(1 per cycle), so the loop may be shuffle-bound'})
+        if v.get('vector_array'):
+            out.append({'k': k, 'kind': 'vector-array', 'sev': 'high' if v['packed'] >= 2 else 'medium',
+                        'loop': L['id'],
+                        'msg': f'`{v["vector_array_var"]}` ({v["vector_array_size"]} bytes) is stored and loaded '
+                               f'through memory {v["vector_array"]} time(s) per iteration: an array of vectors '
+                               'indexed with values the compiler cannot resolve at compile time stays in memory'})
         vs = v.get('vector_stack', 0)
         simd_loop = v['packed'] >= 2 or (v['packed'] and v['width'] >= 256)
         if vs and simd_loop and (v['vregs'] >= v['vregs_max'] - 2 or L['calls']):
@@ -2532,17 +2842,52 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
         nbytes = sum(objs[k].size for k in ks)
         calls = sorted({rows[insns[k][0]].get('cn', '?') for k in ks if cfg.kind[k] in ('call', 'icall')})
         lo_addr = min(objs[k].address for k in ks)
+        line_k = hdr_k if src_str(hdr_k) else next(
+            (k for k in sorted(ks, key=lambda k: objs[k].address) if src_str(k)), hdr_k)
         loops.append({'id': li, 'header': f'{objs[hdr_k].address:x}', 'hdr_row': insns[hdr_k][0],
                       'depth': L['depth'], 'parent': L['parent'], 'inner': L['inner'],
-                      'insns': len(ks), 'bytes': nbytes, 'line': src_str(hdr_k), 'src': src_text(hdr_k),
+                      'insns': len(ks), 'bytes': nbytes, 'line': src_str(line_k), 'src': src_text(line_k),
                       'calls': calls, 'align': objs[hdr_k].address % 64,
                       'lines64': (lo_addr + nbytes - 1) // 64 - lo_addr // 64 + 1,
                       '_ks': ks, '_hk': hdr_k})
         if x86:
-            sv = loop_simd(objs, memops, ks)
+            sv = loop_simd(objs, memops, ks, hdr_k)
             if sv:
                 loops[-1]['simd'] = sv
     if x86:
+        # who owns the vector-sized stack slots each loop touches: spills/temporaries (register pressure) vs a
+        # source array of vectors that stays in memory
+        def slot_var(c):
+            for v in out_vars:
+                for sg in v['segs']:
+                    for cc, sz in sg.get('cr', []):
+                        if cc <= c < cc + sz:
+                            return v
+            return None
+        for L in loops:
+            sv = L.get('simd')
+            if not sv:
+                continue
+            st, ld = sv.pop('_st'), sv.pop('_ld')
+            press, arr = {}, defaultdict(int)
+            for c in set(st) | set(ld):
+                v = slot_var(c)
+                if v is not None and not v.get('tmp') and not v.get('vec') and (v.get('sz') or 0) > 16:
+                    if c in st and c in ld:
+                        arr[v['n']] += st[c] + ld[c]
+                    continue
+                if c in ld and (c in st or v is None or v.get('tmp') or v.get('vec')):
+                    press[c] = st.get(c, 0) + ld[c]          # spilled, or a spilled invariant reloaded
+            sv.pop('vector_stack', None)
+            sv.pop('vector_spill_slots', None)
+            if press:
+                sv['vector_stack'] = sum(press.values())
+                sv['vector_spill_slots'] = len(press)
+            if arr:
+                name = max(arr, key=arr.get)
+                sv['vector_array'], sv['vector_array_var'] = arr[name], name
+                sv['vector_array_size'] = next((v.get('sz') for v in out_vars if v['n'] == name), None)
+            sv['summary'] = simd_summary(sv)
         hazards += loop_simd_findings(loops, cfg, any(L.get('simd') and L['simd']['packed'] for L in loops), None)
     for L in loops:
         if L['inner'] and L['bytes'] <= 64 and L['align'] % 16 and x86:
@@ -2555,8 +2900,16 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
                 res = ctx.mca.run(machine, objs, L['_ks'], cfg, ctx.mca_budget)
                 if res:
                     L['mca'] = res
+                    notes = []
                     if L['calls']:
-                        res['note'] = 'loop calls ' + ', '.join(L['calls'][:4]) + ': time inside callees is not included'
+                        notes.append('loop calls ' + ', '.join(L['calls'][:4]) + ': time inside callees is not included')
+                    if any(_WEAK_STORE.match(objs[k].mnemonic) for k in L['_ks']):
+                        notes.append('the loop has non-temporal/direct stores: llvm-mca models them as ordinary '
+                                     'cached stores, so the real cost (memory bandwidth, write-combining) is higher')
+                    if any(_GATHER.match(objs[k].mnemonic) or _SCATTER.match(objs[k].mnemonic) for k in L['_ks']):
+                        notes.append('gathers/scatters: llvm-mca does not include microcode mitigations (Downfall/GDS)')
+                    if notes:
+                        res['note'] = '; '.join(notes)
 
     # per-row loop info for the gutter
     for k in range(n):
@@ -2591,12 +2944,17 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
                 'unit': ctx.heat.unit, 'max': max(counts) if counts else 0, 'bin_total': ctx.heat.total_bin}
         for L in loops:
             L['heat'] = sum(counts[k] for k in L['_ks'])
+            own = [k for k in L['_ks'] if cfg.loop_of[k] == L['id']]     # not counting nested loops
+            L['heat_self'], L['insns_self'] = sum(counts[k] for k in own), len(own)
     inl_map = InlineMap(dw, fdie)
     for L in loops:
         del L['_ks']
         hk = L.pop('_hk')
         # a loop header inside an inlined library/intrinsic header: name the user's line too
-        u = inl_map.at(objs[hk].address, src_of[hk])
+        lk = hk if src_of[hk] and src_of[hk][1] else next(
+            (k for k in sorted(range(n), key=lambda k: objs[k].address)
+             if cfg.loop_of[k] is not None and src_of[k] and src_of[k][1] and objs[k].address >= objs[hk].address), hk)
+        u = inl_map.at(objs[lk].address, src_of[lk])
         if u and u.get('user_src') and u['user_src'] != L['line']:
             L['lib_line'], L['line'], L['src'] = L['line'], u['user_src'], u['user_text']
 
@@ -2604,6 +2962,7 @@ def analyze_function(ctx, fdie, franges, fname, linkage, path, vars_):
          'line': dw.attr_via_origin(fdie, 'DW_AT_decl_line'), 'addr': f'{ordered[0][0]:x}',
          'size': sum(hi - lo for lo, hi in franges), 'rows': rows, 'vars': out_vars, 'ev': events,
          'loops': loops, 'hz': hazards, 'frame': frame, 'heat': heat, 'ranges': ranges_info,
+         'isa': [feature_label(f) for f in sorted_features(implied_away(function_isa(objs)))] if x86 else [],
          'producer': ctx.producer_of(fdie)}
     F['_objs'], F['_insns'], F['_cfg'], F['_src'], F['_srctext'] = objs, insns, cfg, src_str, src_text
     F['_dw_line'] = lambda k: src_of[k]
@@ -2744,13 +3103,15 @@ def make_findings(F, ctx):
         h = rows[insns[k][0]].get('h', 0)
         if F['heat']:
             if kw.get('loop') is not None:      # a finding about a whole loop: the loop's samples
-                h = loops[kw['loop']].get('heat', 0)
+                LL = loops[kw['loop']]
+                h = LL.get('heat_self', LL.get('heat', 0)) if not LL.get('inner') else LL.get('heat', 0)
             d['heat'] = h
             d['heat_pct'] = round(100.0 * h / heat_tot, 1) if heat_tot else 0.0
             # samples skid between neighbouring instructions: inside a loop, rank by at least the loop's
             # average per instruction, so a reload in a hot loop is not buried because no sample hit it exactly
             L = loops[d['loop']] if d.get('loop') is not None and d['loop'] < len(loops) else None
-            d['_rank_heat'] = max(h, (L.get('heat', 0) / max(1, L['insns'])) if L else 0)
+            d['_rank_heat'] = max(h, (L.get('heat_self', L.get('heat', 0)) / max(1, L.get('insns_self', L['insns'])))
+                                  if L else 0)
         d.update(kw)
         out.append(d)
 
@@ -3450,6 +3811,8 @@ def render_text(B, funcs, args):
             continue
         hot = f'   {F["heat"]["share"]:.1f}% of {F["heat"]["unit"]}' if F.get('heat') else ''
         w(color(F['name'], 'bold') + color(f'   {F["file"]}:{F["line"]}   0x{F["addr"]}, {F["size"]} bytes{hot}', 'dim'))
+        if F.get('isa'):
+            w(color(f'    ISA: {", ".join(F["isa"])}', 'dim'))
         fr = F['frame']
         if fr['bytes'] is not None:
             w(color(f'    frame {fr["bytes"]} bytes ({fr["pages"]} page{"s" if fr["pages"] != 1 else ""}), '
@@ -3531,6 +3894,18 @@ HINTS = {
                 'vectorised reduction GCC/Clang need reassociation: -fassociative-math (part of -ffast-math) or '
                 '#pragma omp simd reduction(+:s) with -fopenmp-simd. Check the result tolerates the different '
                 'rounding.',
+    'crypto-chain': 'Work on 4-8 independent blocks at once (CTR/GCM/XTS process blocks in parallel; for CBC '
+                    'encryption, which is serial per message, interleave several messages), or fold 4 lanes in '
+                    'parallel for CRC/GHASH and combine at the end. With VAES/VPCLMULQDQ one ymm holds 2 blocks.',
+    'shuffle-bound': 'Often the data layout: an array of structs has to be de-interleaved every iteration; a '
+                     'structure-of-arrays (or AoSoA) layout lets plain loads feed the math. Otherwise trade shuffles '
+                     'for loads (broadcast/unaligned loads use load ports) and check llvm-mca\'s port pressure.',
+    'vector-array': 'Fully unroll the loops that index it so every index is a compile-time constant '
+                    '(#pragma GCC unroll N / clang loop unroll(full), or templates), or use separate named vector '
+                    'variables; check the result with regspill again.',
+    'nt-order': 'Non-temporal and MOVDIRI/MOVDIR64B stores are weakly ordered: _mm_sfence() before the store that '
+                'publishes them (ready flag, tail pointer, doorbell that must follow the descriptor).',
+    'slow-simd-op': 'Replace with cheaper sequences in hot loops (see the message), then compare with llvm-mca.',
     'isa': 'Check -march/--mcpu: build this code for the CPU you deploy on, or keep it behind a run-time dispatch '
            '(__builtin_cpu_supports, function multiversioning with target_clones) with a fallback.',
     'gather': 'Prefer contiguous loads: a structure-of-arrays layout, loading and permuting (vpermps/vpshufb), or '
@@ -3675,6 +4050,14 @@ def render_markdown(binaries, args, diff=None, checks=None):
         prods = sorted({F['producer'] for F in funcs if F.get('producer')})
         for p in prods[:3]:
             w(f'- compiler: `{p}`')
+        isa = sorted({x for F in funcs for x in F.get('isa', [])},
+                     key=lambda x: [feature_label(f) for f in FEATURE_ORDER].index(x)
+                     if x in [feature_label(f) for f in FEATURE_ORDER] else 99)
+        if isa:
+            w(f'- instruction sets used beyond SSE2 (analysed functions): {", ".join(isa)}')
+        if B.target_cpu:
+            feats = cpu_features(B.target_cpu)
+            w(f'- target CPU: {B.target_cpu}' + (f' (features from {feats[1]} -march={B.target_cpu})' if feats else ''))
         if B.heat:
             w(f'- profile: {B.heat.source}: {B.heat.total_bin} of {B.heat.total_all} {B.heat.unit} landed in this binary')
         if B.mca:
@@ -3736,7 +4119,9 @@ def render_issue_md(F, g, i, context, with_fn=True):
     if F.get('heat'):
         L = F['loops'][g['loop']] if g.get('loop') is not None and g['loop'] < len(F['loops']) else None
         bt = F['heat'].get('bin_total') or 0
-        lh = f'loop: {100.0 * L.get("heat", 0) / bt:.2f}%' if L and bt and L.get('heat') else ''
+        lh_v = L.get('heat_self', L.get('heat', 0)) if L else 0
+        lh = (f'{"its loop" if L.get("inner") else "this loop level, nested loops excluded"}: '
+              f'{100.0 * lh_v / bt:.2f}%') if L and bt and lh_v else ''
         if g.get('heat_all_pct'):
             where.append(f'{g["heat_all_pct"]}% of all {F["heat"]["unit"]}')
         else:
@@ -3780,6 +4165,8 @@ def render_function_md(F, B, args):
     w = out.append
     w(f'### Function `{compact_sig(F["name"])}`')
     w('')
+    if F.get('isa'):
+        w(f'- instruction sets beyond SSE2: {", ".join(F["isa"])}')
     m = func_metrics(F)
     fr = F['frame']
     w(f'- defined at {F["file"]}:{F["line"]}, 0x{F["addr"]}, {F["size"]} bytes' +
@@ -3800,6 +4187,8 @@ def render_function_md(F, B, args):
           (f' (library line {L["lib_line"]})' if L.get('lib_line') else '') +
           (f', calls {", ".join(L["calls"][:4])}' if L['calls'] else '') +
           (f', {L["heat"]} {F["heat"]["unit"]}' if F.get('heat') else ''))
+        if mca.get('note') and mca.get('cycles_per_iter'):
+            w(f'    - llvm-mca caveat: {mca["note"]}')
         if mca.get('bottleneck') and args.verbose:
             for b in mca['bottleneck'][:6]:
                 w(f'    - {b.strip()}')
@@ -3874,7 +4263,7 @@ def function_json(F):
     return {
         'name': F['name'], 'short_name': compact_sig(F['name']), 'linkage_name': F['linkage'],
         'file': F['file'], 'line': F['line'],
-        'address': '0x' + F['addr'], 'size': F['size'], 'compiler': F.get('producer'),
+        'address': '0x' + F['addr'], 'size': F['size'], 'compiler': F.get('producer'), 'isa': F.get('isa', []),
         'heat': F.get('heat'), 'frame': F['frame'], 'code_ranges': [
             {'from': hex(r['lo']), 'to': hex(r['hi']), 'section': r['section'], 'symbol': r['symbol'], 'cold': r['cold']}
             for r in F['ranges']],
@@ -3930,13 +4319,17 @@ SIMD (x86):
   no-vector-spills       no vector register pressure: no vector spills/reloads in loops
   no-gather              no gathers or scatters      no-fp-chains   no single-accumulator FP reductions
   no-avx-sse-mix         no missing vzeroupper, no legacy SSE mixed with AVX
+  isa=MARCH              only instructions -march=MARCH has (e.g. isa=haswell, isa=x86-64-v3, isa=znver3);
+                         features come from the installed clang/gcc
+  no-crypto-chains       AES/CLMUL work spread over 3+ independent streams
+  no-nt-order            an sfence between non-temporal/direct stores and a later plain store
 Unknown rule names fail the check (so a typo cannot silently pass)."""
 
 KNOWN_RULES = {'no-spills', 'no-spills-in-loops', 'no-reloads-in-loops', 'no-calls', 'no-calls-in-loops',
                'allow-calls', 'no-heavy-calls', 'max-frame', 'no-div', 'no-atomics', 'no-fences', 'no-indirect',
                'no-jcc-erratum', 'no-sf-stalls', 'no-syscalls', 'max-cycles', 'vectorized', 'vectorised',
                'min-vector-width', 'max-vector-width', 'no-vector-spills', 'no-gather', 'no-fp-chains',
-               'no-avx-sse-mix'}
+               'no-avx-sse-mix', 'isa', 'no-crypto-chains', 'no-nt-order'}
 
 _ANNOT = re.compile(r'regspill:\s*(.+?)\s*(?:\*/)?\s*$')
 
@@ -4061,7 +4454,8 @@ def run_checks(binaries, rule_file):
                                     ('no-jcc-erratum', ('jcc-erratum',)), ('no-sf-stalls', ('sf-stall',)),
                                     ('no-syscalls', ('syscall',)), ('no-gather', ('gather', 'scatter')),
                                     ('no-fp-chains', ('fp-chain',)),
-                                    ('no-avx-sse-mix', ('vzeroupper', 'sse-legacy', 'avx-sse-mix'))):
+                                    ('no-avx-sse-mix', ('vzeroupper', 'sse-legacy', 'avx-sse-mix')),
+                                    ('no-crypto-chains', ('crypto-chain',)), ('no-nt-order', ('nt-order',))):
                     if rule in rules and k in kinds:
                         fail(rule, f, f['msg'])
             if 'no-calls' in rules:
@@ -4073,6 +4467,17 @@ def run_checks(binaries, rule_file):
                         continue
                     fail('no-calls', r['a'], f'call to {cn or r["o"]}')
             simd = [L['simd'] for L in F['loops'] if L.get('simd')]
+            if 'isa' in rules:
+                march = str(rules['isa'])
+                feats = cpu_features(march) if march and march is not True and march != 'True' else None
+                if feats is None:
+                    fail('unknown-rule', F['addr'], f'isa={march}: no installed compiler knows -march={march}')
+                else:
+                    for f, k in function_isa(F['_objs']).items():
+                        if f not in feats[0]:
+                            o = F['_objs'][k]
+                            fail('isa', f'{o.address:x}', f'{feature_label(f)} instruction `{o.mnemonic} {o.op_str}` '
+                                 f'is not in -march={march}')
             if ('vectorized' in rules or 'vectorised' in rules) and F['loops'] and \
                     not any(v['packed'] for v in simd) and \
                     not any(c['rule'] == 'vectorized' and c['function'] == F['name'] for c in out):

@@ -111,9 +111,38 @@ these come from hand-written asm, `-mno-vzeroupper`, or code built without `-mav
 reported for those targets (or an unknown one). Try `-mprefer-vector-width=256` and measure.
 
 ### isa
-An instruction the target CPU (`--mcpu`) does not have (AVX-512 on Zen 3 / client Intel, AVX2 on
-Sandy Bridge, ...). Faults unless the code is only reached behind a runtime CPU check
-(`__builtin_cpu_supports`, `target_clones`).
+An instruction the target CPU (`--mcpu`) does not have, per the installed clang/gcc's `-march`
+definition (VAES/VPCLMULQDQ before Ice Lake / Zen 3, MOVDIRI/MOVDIR64B outside Tremont, Tiger Lake,
+Alder Lake and Sapphire Rapids or later, AVX-512 on Zen 3 / client Intel, ...). Faults unless the code is
+only reached behind a runtime CPU check (`__builtin_cpu_supports`, CPUID, `target_clones`). The
+`isa=MARCH` rule enforces this in CI.
+
+### crypto-chain
+AES rounds or carry-less multiplies whose state is carried from one iteration to the next in only one
+or two registers: CBC encryption, a single-lane CRC/GHASH fold. Each `aesenc` waits for the previous
+(~3-4 cycles) although the core could start 1-2 per cycle; llvm-mca shows it (10 rounds ≈ 40
+cycles/block). Not reported when blocks are independent (CTR), even if they reuse one register.
+- Try: 4-8 blocks in flight (CTR/GCM/XTS, or several CBC messages interleaved), 4 folding lanes for
+  CRC/GHASH combined at the end; with VAES/VPCLMULQDQ each ymm holds 2 lanes.
+
+### vector-array
+A local array of vectors (`__m256 r[8]`) is stored and loaded through memory in the loop, because
+it is indexed with values the compiler cannot resolve at compile time.
+- Try: fully unroll the indexing loops (`#pragma GCC unroll 8`, templates), or named variables.
+
+### shuffle-bound
+Many of the loop's vector ops are shuffles, permutes or blends; Intel runs most on one port, so they
+can limit throughput. Usually an array-of-structs being de-interleaved: use SoA/AoSoA.
+
+### slow-simd-op
+`dpps`/`dppd` (4+ uops, ~11-13 cycles), SSE4.2 `pcmpistri`-family string ops, `vpmulld` (2 uops,
+~10 cycles on Intel), AVX2 masked stores (`vmaskmovps`, slow on AMD). Usually cheaper sequences exist.
+
+### nt-store / direct-store / nt-order
+`vmovntps`/`movnti` and `movdiri`/`movdir64b` bypass the cache and are weakly ordered. `nt-order`: a
+plain store follows them with no `sfence`, so another core can see it (a ready flag, a ring tail)
+before the data. Fix: `_mm_sfence()` before the publishing store. Direct stores to ordinary memory
+are slow when issued back to back; they are meant for device doorbells/portals.
 
 ## Variable statuses
 `REG` only in registers · `SPILL` register and stack at different times · `STACK` only on the stack
