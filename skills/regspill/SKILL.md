@@ -99,6 +99,27 @@ paste back a function summary).
 - Do not recommend flags or attributes that change semantics (`-ffast-math`,
   `-fno-stack-protector`) without saying what they give up.
 
+### SIMD code (x86)
+
+- Each loop line says what the compiler really emitted: `256-bit SIMD (18 vector ops), 8 vector
+  spill/reload, 16/16 vector regs`, `scalar FP (8 ops), not vectorised`, or `vector moves only`
+  (copies, not math). Compare that with what the user intended (intrinsics width, `-march`).
+- Always pass `--mcpu` for vector code: gather/scatter cost, compress-store (very slow on Zen 4),
+  AVX-512 clock effects (Skylake-SP family only) and whether the CPU has the ISA at all (`isa`
+  finding: SIGILL risk unless behind runtime dispatch) depend on it.
+- Typical SIMD findings and their first fixes: `vector-pressure` (more live vectors than 16 ymm /
+  32 zmm, or vectors kept across a call: SysV has no callee-saved vector registers) → fewer
+  accumulators/unrolling, broadcast constants from memory, inline or hoist the call; `fp-chain`
+  (one accumulator, latency-bound) → several accumulators; `scalar-loop` → ask the compiler why
+  (`-fopt-info-vec-missed`), usually FP reassociation, aliasing (`__restrict`) or a call; `gather` →
+  SoA layout or load+permute. Details: [reference/issue-kinds.md](reference/issue-kinds.md).
+- Not visible in the binary, so say so and suggest measuring when it may matter: denormals (FP
+  assists: `perf list | grep -i assist`, fix with FTZ/DAZ in MXCSR if precision allows), cache-line
+  splits of unaligned vector loads, 4K aliasing, memory bandwidth limits. llvm-mca assumes L1 hits:
+  a "fast" vector loop can still be bandwidth-bound.
+- To confirm vectorisation is kept across changes: `--diff` (shows `vector_width 256→0`,
+  `new: scalar-loop`) and rules like `// regspill: vectorized, min-vector-width=256, no-vector-spills`.
+
 ## 5. What to give the user
 
 Start with the answer: the top two or three issues that matter, each as: their source line, what

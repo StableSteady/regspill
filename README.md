@@ -18,7 +18,14 @@ build-id or `.gnu_debuglink`), disassembles each function, and reports:
 - **llvm-mca** cycles-per-iteration estimates for inner loops.
 - **Latency hazards**: division, atomics, fences, indirect / PLT / heavy calls (allocation, I/O,
   locks, TLS helpers, `memcpy`), store-forwarding stalls and round trips, Intel JCC-erratum
-  branches, AVX/SSE mixing, stack probes, stack protector, large frames.
+  branches, stack probes, stack protector, large frames.
+- **SIMD** (x86): per loop, the vector width actually used, vector vs scalar FP math, vector
+  registers in use, gathers/scatters, lane-crossing and horizontal shuffles, masked ops. Findings
+  for loops that were not vectorised, serial FP reduction chains, vector register pressure and
+  vectors spilled around calls, gathers/scatters and compress-stores on cores where they are slow,
+  missing `vzeroupper`, legacy SSE mixed with AVX, AVX-512 clock effects on Skylake-SP, and
+  instructions the target CPU (`--mcpu`) cannot run. `__m256`/`__m512` variables are shown in
+  `ymm`/`zmm` registers.
 - **Stack frame layout** and **struct layouts** (holes, padding, cache lines), cold split parts.
 - **Diff** of two builds per function and source line, and **CI rules** checked from source
   comments.
@@ -70,11 +77,29 @@ ln -s "$PWD/skills/regspill" ~/.claude/skills/regspill     # Claude Code, all pr
 ./tools/package_skill.sh                                   # dist/regspill.skill, tool bundled inside
 ```
 
+## SIMD code
+
+Pass the CPU you deploy on (`--mcpu skylake-avx512`, `icelake-server`, `znver4`, ...): whether a
+gather or a compress-store is slow, whether 512-bit code lowers clocks, and whether an instruction
+exists at all depend on it. Loop lines read like
+`256-bit SIMD (18 vector ops), 8 vector spill/reload, 16/16 vector regs` or
+`scalar FP (8 ops), not vectorised`. CI rules for vector code:
+
+```
+// regspill: vectorized, min-vector-width=256, no-vector-spills, no-fp-chains, no-avx-sse-mix
+// regspill: max-vector-width=256        (no zmm, e.g. to avoid AVX-512 clock effects)
+```
+
+`--diff` reports lost vectorisation (`vector_width 256→0`, `new: scalar-loop`) between builds.
+
 ## Examples
 
 `examples/sample.cpp` has one function per storage outcome (registers, address taken, register
 pressure, struct by value, reload before a loop). `examples/workload.cpp` is a bigger mix (SHA-256,
 Dijkstra, sort, an LZ77 compressor, a 4-lane hash) annotated with `// regspill:` rules.
+`examples/simd.cpp` covers SIMD: AVX2 and AVX-512 intrinsics, a register-starved micro-kernel,
+vectors live across a call, auto-vectorised and strict-FP loops, gathers, compress-store, lane
+crossing and legacy SSE (`g++ -O3 -g -march=x86-64-v3`).
 
 ## Tests
 
@@ -84,7 +109,8 @@ python3 -m pytest -q tests/      # compiles examples/ with g++, checks results a
 
 ## Limits
 
-Only x86-64 is tested; AArch64/ARM/RISC-V paths exist but are unverified. Arrays walked by an
+Only x86-64 is tested; AArch64/ARM/RISC-V paths exist but are unverified (SIMD analysis is x86
+only). Rules naming unknown checks fail rather than pass silently. Arrays walked by an
 advancing pointer are not attributed to the array. Split DWARF
 (`.dwo`/`.dwp`) is not supported. Locations are the compiler's own account in the debug info;
 Clang sometimes ends a location where it briefly spills. llvm-mca assumes L1 hits and perfect

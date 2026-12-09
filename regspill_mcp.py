@@ -33,6 +33,10 @@ separate .debug file). Typical flow:
 4. Drill in with asm(binary, function, around=address), variable(...), loops(...), frame(...),
    where_is(binary, address) for an address from a perf report, struct_layout(binary, name).
 5. diff(old, new) to compare two builds; check(binary, rules) for CI-style rules.
+SIMD (x86): loops() shows each loop's vector width and whether it was vectorised; issues include vector register
+pressure, gathers/scatters, serial FP reduction chains, missing vzeroupper, legacy SSE mixed with AVX, and
+512-bit frequency effects; pass mcpu so CPU-specific ones (gathers, compress-store, AVX-512 clocks) are judged
+for the right core.
 Functions can be named by a substring of their demangled name or by an address (0x...)."""
 
 
@@ -106,8 +110,9 @@ TOOLS = [
                              'name': {'type': 'string', 'description': 'variable name (or tmpN for a compiler temporary)'}},
                             ['binary', 'function', 'name'])},
     {'name': 'loops',
-     'description': 'Loops of a function: header, source line, nesting, size, alignment, heat, calls inside, and '
-                    'llvm-mca cycles/iteration, IPC and bottleneck analysis.',
+     'description': 'Loops of a function: header, source line, nesting, size, alignment, heat, calls inside, SIMD '
+                    'profile (vector width, scalar FP math, gathers, lane-crossing shuffles, vector registers used, '
+                    'vector spills, serial FP chains), and llvm-mca cycles/iteration, IPC and bottleneck analysis.',
      'inputSchema': _schema({'binary': S_BIN, 'function': S_FN}, ['binary', 'function'])},
     {'name': 'frame',
      'description': 'Stack frame layout: size, pages, saved registers, canary, variables and compiler temporaries by '
@@ -478,6 +483,13 @@ def t_loops(S, a):
             out.append(f'- heat: {L.get("heat", 0)} {F["heat"]["unit"]}')
         if L['calls']:
             out.append(f'- calls: {", ".join(L["calls"])}')
+        if L.get('simd'):
+            v = L['simd']
+            out.append(f'- SIMD: {v["summary"]}')
+            if v.get('chain'):
+                out.append(f'- serial FP chain: {v["chain"]["ops"]} add/FMA per iteration into {v["chain"]["reg"]}')
+        if L.get('lib_line'):
+            out.append(f'- header instruction comes from {L["lib_line"]} (inlined)')
         if m.get('cycles_per_iter') is not None:
             out.append(f'- llvm-mca ({m["cpu"]}): ~{m["cycles_per_iter"]} cycles/iteration, IPC {m.get("ipc")}, '
                        f'block reciprocal throughput {m.get("block_rthroughput")}')

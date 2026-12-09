@@ -68,7 +68,56 @@ Informational. Loop alignment rarely matters except for tiny hot loops (`-falign
 mixing legacy SSE with 256-bit AVX without `vzeroupper` can cost transitions; the stack protector
 adds a load/compare/branch per call; TLS access via `fs:`; `rdtsc`; spin-wait `pause`.
 
+## SIMD (x86)
+
+### scalar-loop
+An inner loop does scalar FP math (`addss`, `vfmadd231sd`, ...) and no packed math: not vectorised.
+Shown as info when another loop in the function is vectorised (probably its remainder loop).
+- Confirm: `-fopt-info-vec-missed` (GCC) / `-Rpass-missed=loop-vectorize` (Clang) says why.
+- Try: reassociation for FP reductions (`-fassociative-math`, or `#pragma omp simd reduction(+:s)`
+  with `-fopenmp-simd`), `__restrict` for aliasing, remove calls/early exits, unit strides.
+
+### fp-chain
+Several add/FMA per iteration accumulate into one register that nothing else in the loop redefines:
+a serial dependency chain, so the loop runs at (ops × add latency) per iteration. llvm-mca's
+cycles/iteration usually confirms it (e.g. 8 adds → ~32 cycles).
+- Try: 4-8 independent accumulators combined after the loop (needs reassociation for compiler code).
+
+### vector-pressure
+Vector values are stored to and reloaded from stack slots inside a SIMD loop: either all 16 ymm (32
+zmm) registers are in use, or the loop calls a function (no vector register survives a call in the
+SysV ABI). Reloads of vector temporaries in the same loop carry the same hint.
+- Confirm: the loop's `N/16 vector regs` and `vector spill/reload` counts; `↓ tmpN` / `↑ tmpN` with
+  `ymmword ptr [rsp + ...]` in the asm.
+- Try: fewer accumulators / less unrolling, use constants as memory operands or broadcasts, AVX-512 or
+  ymm16-31 (32 registers), split the loop, inline or hoist the call.
+
+### gather / scatter / compress-store
+One memory access per element. Gathers are slow on AMD Zen 1-3 and on Intel Skylake through Ice
+Lake/Tiger Lake with the Downfall (GDS) mitigation; scatters are slow everywhere;
+`vcompressps`/`vpcompressd` straight to memory is microcoded and very slow on Zen 4.
+- Try: SoA layout, contiguous loads + permutes, compress into a register then store.
+
+### horizontal
+`haddps`/`phaddd` in a loop: 3 uops each. Keep vertical accumulators, reduce once after the loop.
+
+### vzeroupper / sse-legacy / avx-sse-mix
+Upper halves of ymm0-15/zmm0-15 dirty at a call or return, or legacy (non-VEX) SSE in an AVX binary:
+transition penalties (pre-Skylake) or false dependencies. Compilers add `vzeroupper` themselves;
+these come from hand-written asm, `-mno-vzeroupper`, or code built without `-mavx`.
+
+### avx512-freq
+512-bit instructions on Skylake-SP/Cascade Lake/Cooper Lake lower the core clock for a while. Only
+reported for those targets (or an unknown one). Try `-mprefer-vector-width=256` and measure.
+
+### isa
+An instruction the target CPU (`--mcpu`) does not have (AVX-512 on Zen 3 / client Intel, AVX2 on
+Sandy Bridge, ...). Faults unless the code is only reached behind a runtime CPU check
+(`__builtin_cpu_supports`, `target_clones`).
+
 ## Variable statuses
 `REG` only in registers · `SPILL` register and stack at different times · `STACK` only on the stack
 (address taken, too big, or -O0) · `VALUE` no storage: a constant or computed from other registers
 · `MEM` behind a pointer · `GONE` no location in the debug info (not necessarily optimised away).
+Vector variables (`__m256`, ...) are named by their real register width (`ymm3`, `zmm1`); mask
+variables (`__mmask16`) live in `k` registers.

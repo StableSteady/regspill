@@ -34,23 +34,36 @@ relative to the CFA (the caller's stack pointer before the call; locals are nega
 | `types` | keys into the binary's `types` for structs reached from this function's variables |
 
 **Variable**: `name`, `kind` ("param" | "local" | "temporary"), `inlined_from`, `decl_line`, `size`,
+`vector` (SIMD types only, e.g. `"__m256 = 8 x float"`; their registers are named `ymm`/`zmm` by size),
 `status` ("REG" | "SPILL" | "STACK" | "VALUE" | "MEM" | "GONE"), `breakdown_pct` {kind: %},
 `locations` [{`from`, `to`, `kind` ("reg" | "stack" | "value" | "mem"), `where` (e.g. `rbx`,
 `[rsp+0x1c]`), `dwarf` (the debug info's own description), `cfa_ranges` [[cfa, size]]}],
 `register_copies` [{`from`, `to`, `registers`, `how` ("load" = reloaded, "store" = still in the
 register it was stored from), `at`}].
 
-**Loop**: `id`, `header`, `depth`, `parent` (loop id or null), `inner`, `insns`, `bytes`, `line`,
-`src`, `calls` [callee names], `align` (header offset in its 64-byte line), `lines64`, `heat`
+**Loop**: `id`, `header`, `depth`, `parent` (loop id or null), `inner`, `insns`, `bytes`, `line` and
+`src` (the user's own line; when the header instruction is inlined library or intrinsic code,
+`lib_line` holds that line), `calls` [callee names], `align` (header offset in its 64-byte line),
+`lines64`, `simd` (x86, see below), `heat`
 (with a profile), `mca` {`cycles_per_iter`, `ipc`, `uops_per_cycle`, `block_rthroughput`,
 `instructions`, `cpu`, `bottleneck` [lines], `dropped` [asm llvm-mca could not parse], `note`,
 `error`}.
+
+**Loop `simd`**: `summary` (one line), `width` (widest vector math in bits, 0 = none), `packed`
+(vector math instructions), `scalar_fp` (scalar FP math), `vector_moves`, `move_width` (when there are
+only vector moves), `vregs` / `vregs_max` (distinct vector registers used / available: 16, or 32 with
+AVX-512), optional `gather`, `scatter`, `lane_crossing`, `horizontal`, `masked`, `vector_stack` and
+`vector_spill_slots` (vector spills: stack slots written from and read back into vector registers in
+the loop), `chain` {`reg`, `ops`, `accumulators`} (a serial FP add/FMA chain carried around the loop).
 
 **Issue**: `title`, `kinds` [kind], `sev` ("high" | "medium" | "low" | "info"), `score`, `addrs`,
 `count` (instructions merged), `msgs` [str], `vars`, `depth` (loop depth), `src` (file:line of the
 instruction), `line_text`, `user_src` / `user_text` (first line in the user's own code when the
 instruction is in inlined library code), `inlined_via` [callee, innermost first], `heat`,
-`heat_pct` (% of the function), `heat_all_pct` (% of the binary), `hints` [str].
+`heat_pct` (% of the function), `heat_all_pct` (% of the binary), `hints` [str], `loop` (innermost
+loop id), `also_at` [file:line] (the same spill/reload/call problem at other lines of the same loop,
+merged into this issue). Ranking with a profile uses at least the loop's average heat per
+instruction, because samples skid.
 
 **Finding**: like an issue but for one instruction and one `kind`: `kind`, `sev`, `addr`, `src`,
 `line_text`, `depth`, `msg`, `asm`, `score`, optional `var`, `tmp`, `user_src`, `user_text`,
@@ -59,12 +72,16 @@ instruction is in inlined library code), `inlined_via` [callee, innermost first]
 Kinds: `reload-in-loop`, `spill-in-loop`, `reload`, `spill`, `call-in-loop`, `heavy-call`,
 `sf-stall`, `sf-trip`, `div`, `fp-div`, `atomic`, `fence`, `serialize`, `tsc`, `syscall`, `pause`,
 `indirect-call`, `indirect-jump`, `call`, `tls`, `stack-protector`, `stack-probe`, `large-frame`,
-`jcc-erratum`, `loop-align`, `avx-sse-mix`, `loop-estimate`.
+`jcc-erratum`, `loop-align`, `avx-sse-mix`, `loop-estimate`; SIMD: `scalar-loop`, `fp-chain`,
+`vector-pressure`, `gather`, `scatter`, `compress-store`, `horizontal`, `vzeroupper`, `sse-legacy`,
+`avx512-freq`, `isa`.
 
 **Struct**: `name`, `kind`, `size`, `lines`, `holes`, `tail_padding`, `decl`, `members` [{`name`,
 `off`, `size`, `type`, `bits`, `hole_before`, `line`, `crosses_line`}].
 
 **Diff**: `a`, `b`, `functions` [{`name`, `status` ("changed" | "same" | "only_a" | "only_b"), `a`,
 `b` (metrics), `added`, `removed` [{`kind`, `var`, `src`, `count`}], `worse`, `better` [metric]}].
+Metrics include `vector_width`, `vectorised_loops`, `scalar_fp_loops` and `vector_spills`; a smaller
+`vector_width` or fewer `vectorised_loops` counts as worse. `src` is the user's own line when known.
 
 **Violation**: `function`, `binary`, `rule`, `addr`, `src`, `msg`, `var`.

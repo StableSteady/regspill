@@ -56,6 +56,9 @@ def builds(tmp_path_factory):
     subprocess.run(['objcopy', '--only-keep-debug', full, out['wl'] + '.debug'], check=True)
     subprocess.run(['objcopy', '--strip-debug', f'--add-gnu-debuglink={out["wl"]}.debug', full, out['wl']], check=True)
     out['align'] = cc('align.cpp', 'align', '-O2', '-mavx2')
+    out['simd'] = cc('simd.cpp', 'simd', '-O3', '-march=x86-64-v3')
+    out['simd_nvz'] = cc('simd.cpp', 'simd_nvz', '-O3', '-march=x86-64-v3', '-mno-vzeroupper')
+    out['simd_novec'] = cc('simd.cpp', 'simd_novec', '-O3', '-march=x86-64-v3', '-fno-tree-vectorize')
     out['dir'] = str(d)
     return out
 
@@ -220,3 +223,91 @@ def test_skill_matches_cli():
     missing = {f for f in used if f not in tool_flags}
     assert not missing, f'skill mentions flags the CLI lacks: {missing}'
     assert '--check' in tool_flags
+
+
+# ---------------------------------------------------------------- SIMD
+def kinds(F):
+    return {f['kind'] for f in F['findings']}
+
+
+def test_simd_vector_variables(builds):
+    doc = model(builds['simd'], '--no-mca')
+    dot = fn(doc, 'dot_avx2')
+    s0 = var(dot, 's0')
+    assert s0['vector'].startswith('__m256') and '8 x float' in s0['vector']
+    assert any(l['where'].startswith('ymm') for l in s0['locations']), 'a __m256 lives in a ymm register'
+    comp = fn(doc, 'compress_positive')
+    assert any(l['where'].startswith('zmm') for l in var(comp, 'v')['locations'])
+    assert any(l['where'] == 'k1' or l['where'].startswith('k') for l in var(comp, 'm')['locations']), 'mask in k reg'
+
+
+def test_simd_loop_profile(builds):
+    doc = model(builds['simd'], '--no-mca')
+    dot = fn(doc, 'dot_avx2')['loops'][0]['simd']
+    assert dot['width'] == 256 and dot['packed'] >= 4 and not dot.get('chain')
+    strict = fn(doc, 'sum_strict')
+    L = strict['loops'][0]['simd']
+    assert L['packed'] == 0 and L['scalar_fp'] >= 4 and L['chain']['ops'] >= 4
+    assert {'scalar-loop', 'fp-chain'} <= kinds(strict)
+    assert fn(doc, 'scale512')['loops'][0]['simd']['width'] == 512
+    assert fn(doc, 'gather_sum')['loops'][0]['simd'].get('gather') == 1
+    # the loop header is in an intrinsics header: the loop names the user's line
+    g = fn(doc, 'gather_sum')['loops'][0]
+    assert g['line'].startswith('simd.cpp:') and g.get('lib_line', '').startswith('avx2intrin.h')
+
+
+def test_simd_vector_spills(builds):
+    doc = model(builds['simd'], '--no-mca')
+    kp = fn(doc, 'kernel_pressure')
+    vp = [f for f in kp['findings'] if f['kind'] == 'vector-pressure']
+    assert vp and vp[0]['sev'] == 'high' and '16 of 16' in vp[0]['msg']
+    ac = fn(doc, 'across_call')
+    assert 'vector-pressure' in kinds(ac)
+    assert any(f['kind'] == 'reload-in-loop' and f.get('var') == 'acc' for f in ac['findings']), \
+        'a __m256 spilled around a call is a reload in the loop, not ignored as a big object'
+    # plain 16-byte struct copies in non-SIMD code are not vector pressure
+    wl = model(builds['wl'], '--no-mca')
+    assert not any('vector-pressure' in kinds(F) for F in wl['binaries'][0]['functions'])
+
+
+def test_simd_cpu_specific(builds):
+    znver3 = model(builds['simd'], '--no-mca', '--mcpu', 'znver3')
+    assert any(f['kind'] == 'isa' for f in fn(znver3, 'scale512')['findings'])
+    assert any(f['kind'] == 'gather' and f['sev'] in ('medium', 'high') for f in fn(znver3, 'gather_sum')['findings'])
+    zen4 = model(builds['simd'], '--no-mca', '--mcpu', 'znver4')
+    assert not any(f['kind'] == 'isa' for f in fn(zen4, 'scale512')['findings'])
+    assert any(f['kind'] == 'compress-store' and f['sev'] == 'high' for f in fn(zen4, 'compress_positive')['findings'])
+    skx = model(builds['simd'], '--no-mca', '--mcpu', 'skylake-avx512')
+    assert 'avx512-freq' in kinds(fn(skx, 'scale512'))
+    spr = model(builds['simd'], '--no-mca', '--mcpu', 'sapphirerapids')
+    assert 'avx512-freq' not in kinds(fn(spr, 'scale512'))
+
+
+def test_simd_vzeroupper_and_legacy_sse(builds):
+    doc = model(builds['simd'], '--no-mca')
+    assert not any('vzeroupper' in kinds(F) for F in doc['binaries'][0]['functions']), 'GCC inserts vzeroupper'
+    assert 'sse-legacy' in kinds(fn(doc, 'sse_sum4'))
+    nvz = model(builds['simd_nvz'], '--no-mca')
+    assert 'vzeroupper' in kinds(fn(nvz, 'dot_avx2'))
+    # returning a __m256 / calling a function that takes or returns one needs no vzeroupper
+    assert 'vzeroupper' not in kinds(fn(nvz, 'build_through_memory'))
+    assert not any(f['kind'] == 'vzeroupper' and 'build_through_memory' in f['msg']
+                   for f in fn(nvz, 'use_built')['findings'])
+
+
+def test_simd_rules_and_diff(builds, tmp_path):
+    rules = tmp_path / 'rules.txt'
+    rules.write_text('dot_avx2: vectorized, min-vector-width=256, no-vector-spills, no-fp-chains\n'
+                     'sum_strict: vectorized\n'
+                     'scale512: max-vector-width=256\n'
+                     'kernel_pressure: no-vector-spills\n'
+                     'saxpy: no-spils\n')
+    r = run(builds['simd'], '--check', '--rules', str(rules), '--no-mca', ok=(1,))
+    out = r.stdout
+    assert 'dot_avx2' not in out
+    assert 'sum_strict' in out and 'vectorized' in out
+    assert 'max-vector-width' in out and 'no-vector-spills' in out
+    assert 'unknown rule `no-spils`' in out
+    assert 'REG ' not in out and 'loop L0' not in out, '--check prints only the verdict'
+    d = run(builds['simd'], builds['simd_novec'], '--diff', '--md', '-', '--no-mca').stdout
+    assert 'vector_width 256→0' in d and 'new: scalar-loop' in d
