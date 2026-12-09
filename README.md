@@ -28,7 +28,7 @@ build-id or `.gnu_debuglink`), disassembles each function, and reports:
   `vpmulld`, AVX2 masked stores on AMD), gathers/scatters/compress-stores where they are slow,
   non-temporal and MOVDIRI/MOVDIR64B stores and a missing `sfence` before publishing them, missing
   `vzeroupper`, legacy SSE mixed with AVX, AVX-512 clock effects on Skylake-SP. Each function lists
-  the extensions it uses (AVX2, FMA, VAES, MOVDIRI, BMI2, ...), and instructions the target CPU
+  the extensions it uses (SSSE3 ... AVX2, FMA, VAES, MOVDIRI, BMI2, ...), and instructions the target CPU
   (`--mcpu`, features taken from the installed clang/gcc) does not have are flagged. `__m256`
   variables are shown in `ymm` registers, and signatures say `__m128i` rather than
   `long long __vector(2)`.

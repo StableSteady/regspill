@@ -114,8 +114,10 @@ reported for those targets (or an unknown one). Try `-mprefer-vector-width=256` 
 An instruction the target CPU (`--mcpu`) does not have, per the installed clang/gcc's `-march`
 definition (VAES/VPCLMULQDQ before Ice Lake / Zen 3, MOVDIRI/MOVDIR64B outside Tremont, Tiger Lake,
 Alder Lake and Sapphire Rapids or later, AVX-512 on Zen 3 / client Intel, ...). Faults unless the code is
-only reached behind a runtime CPU check (`__builtin_cpu_supports`, CPUID, `target_clones`). The
-`isa=MARCH` rule enforces this in CI.
+only reached behind a runtime CPU check (`__builtin_cpu_supports`, CPUID, `target_clones`). Legacy
+SSE3/SSSE3/SSE4.1/SSE4.2 and POPCNT count too (not in baseline x86-64); `tzcnt` does not, because
+older CPUs run its encoding as `bsf`, and `lzcnt` there runs as `bsr` (a wrong result, not a fault).
+The `isa=MARCH` rule enforces this in CI.
 
 ### crypto-chain
 AES rounds or carry-less multiplies whose state is carried from one iteration to the next in only one

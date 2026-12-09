@@ -148,7 +148,7 @@ int main(int argc, char**) {
     const size_t n = 1 << 14;
     std::vector<float> a(n), b(n), c(6 * 24 + 6 * 64, 0.0f), out(n);
     std::vector<int> idx(n);
-    for (size_t i = 0; i < n; ++i) { a[i] = (i % 7) - 3; b[i] = (i % 5) * 0.5f; idx[i] = (i * 7919) % n; }
+    for (size_t i = 0; i < n; ++i) { a[i] = float(int(i % 7) - 3); b[i] = (i % 5) * 0.5f; idx[i] = (i * 7919) % n; }
     int reps = getenv("REPS") ? atoi(getenv("REPS")) : 200;
     double acc = 0;
     for (int r = 0; r < reps; ++r) {

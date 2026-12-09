@@ -208,18 +208,22 @@ OPAQUE float mandel_row(float y0, float x0, float dx, int w, int maxit, int* out
     return total;
 }
 
-// 8. AVX-512 histogram with conflict detection (vpconflictd)
+// 8. AVX-512 histogram: gather, add, scatter; vpconflictd finds duplicate keys in a vector (the scatter
+//    would lose increments), which take a scalar path
 __attribute__((target("avx512f,avx512cd,avx512vl,avx512bw"), NOIPA noinline))
 void histogram512(const uint32_t* keys, size_t n, uint32_t* hist) {
     const __m512i one = _mm512_set1_epi32(1), mask = _mm512_set1_epi32(255);
-    for (size_t i = 0; i + 16 <= n; i += 16) {
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
         __m512i k = _mm512_and_si512(_mm512_loadu_si512(keys + i), mask);
-        __m512i conf = _mm512_conflict_epi32(k);
-        __m512i c2 = _mm512_add_epi32(_mm512_lzcnt_epi32(conf), one);
+        if (_mm512_test_epi32_mask(_mm512_conflict_epi32(k), _mm512_conflict_epi32(k))) {
+            for (int l = 0; l < 16; ++l) ++hist[keys[i + l] & 255];
+            continue;
+        }
         __m512i h = _mm512_i32gather_epi32(k, hist, 4);
-        h = _mm512_add_epi32(h, _mm512_srli_epi32(_mm512_sub_epi32(_mm512_set1_epi32(33), c2), 5));
-        _mm512_i32scatter_epi32(hist, k, h, 4);
+        _mm512_i32scatter_epi32(hist, k, _mm512_add_epi32(h, one), 4);
     }
+    for (; i < n; ++i) ++hist[keys[i] & 255];
 }
 
 // 9. AES: CBC encryption is one serial chain (each block needs the previous one); CTR with VAES
@@ -379,6 +383,12 @@ int main(int argc, char**) {
         scale_tail(o.data(), 1003, 0.5f);
         acc += dots4(f.data(), g.data(), 4096);
         hash_mul(hist.data(), keys.data(), 256);
+    }
+    if (__builtin_cpu_supports("avx512cd")) {        // check the vector histogram against a scalar one
+        std::vector<uint32_t> h1(256), h2(256);
+        histogram512(keys.data(), N, h1.data());
+        for (size_t i = 0; i < N; ++i) ++h2[keys[i] & 255];
+        if (h1 != h2) { printf("histogram mismatch\n"); return 1; }
     }
     printf("%g %u %d\n", acc, hist[3], argc);
 }

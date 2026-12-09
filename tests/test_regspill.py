@@ -379,3 +379,32 @@ def test_isa_rule(builds, tmp_path):
     assert 'isa=no-such-cpu' in out
     assert 'stream_copy(float*, float const*, unsigned long, int volatile*): no-nt-order' in out
     assert 'stream_copy_fenced' not in out
+
+
+def test_legacy_sse_isa_and_tzcnt(tmp_path):
+    src = tmp_path / 't.cpp'
+    src.write_text('''#include <cstdint>
+#include <cstddef>
+#include <immintrin.h>
+__attribute__((noinline)) int ctz(uint64_t x) { return __builtin_ctzll(x); }
+__attribute__((noinline)) int pc(uint64_t x) { return __builtin_popcountll(x); }
+__attribute__((noinline)) void shuf(uint8_t* p, size_t n) {
+    for (size_t i = 0; i + 16 <= n; i += 16)
+        _mm_storeu_si128((__m128i*)(p + i), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + i)), _mm_set1_epi8(3)));
+}
+int main(int c, char**) { uint8_t b[64] = {}; shuf(b, 64); return ctz(c) + pc(c) + b[3]; }
+''')
+    exe = str(tmp_path / 't')
+    subprocess.run(['g++', '-O2', '-g', '-march=x86-64-v2', str(src), '-o', exe], check=True)
+    doc = model(exe, '--no-mca', '--mcpu', 'x86-64')
+    assert fn(doc, 'shuf')['isa'] == ['SSSE3'] and 'isa' in kinds(fn(doc, 'shuf'))
+    assert 'isa' in kinds(fn(doc, 'pc'))                       # popcnt is not in baseline x86-64
+    assert 'isa' not in kinds(fn(doc, 'ctz')), 'tzcnt is rep bsf: older CPUs run it as bsf, no fault'
+    assert not any('isa' in kinds(F) for F in model(exe, '--no-mca', '--mcpu', 'x86-64-v2')['binaries'][0]['functions'])
+
+
+def test_no_vector_spills_covers_vector_arrays(builds, tmp_path):
+    rules = tmp_path / 'r.txt'
+    rules.write_text('sort64: no-vector-spills\n')
+    out = run(builds['heavy'], '--check', '--rules', str(rules), '--no-mca', ok=(1,)).stdout
+    assert 'sort64' in out and 'no-vector-spills' in out

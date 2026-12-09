@@ -1763,6 +1763,8 @@ _CRYPTO = re.compile(r'^v?(aes(?:enc|dec)(?:last)?|pclmul\w*qdq)$')
 _FEAT_CACHE = {}
 FEATURE_NAMES = {'AVX512F': 'AVX-512', 'VPCLMULQDQ': 'VPCLMULQDQ', 'SSE4_2': 'SSE4.2', 'SSE4_1': 'SSE4.1',
                  'AVXVNNI': 'AVX-VNNI'}
+# what happens when a CPU without the extension meets the instruction (default: #UD -> SIGILL)
+FEATURE_CONSEQUENCE = {'LZCNT': 'runs as bsr there and returns a different result (no fault)'}
 
 
 def insn_feature(mn, ops):
@@ -1780,8 +1782,9 @@ def insn_feature(mn, ops):
         return 'VPCLMULQDQ' if wide else 'PCLMUL'
     if mn in ('aesimc', 'vaesimc', 'aeskeygenassist', 'vaeskeygenassist'):
         return 'AES'
+    # tzcnt is not listed: its encoding is `rep bsf`, which older CPUs run as bsf (GCC emits it on purpose)
     simple = {'movdiri': 'MOVDIRI', 'movdir64b': 'MOVDIR64B', 'popcnt': 'POPCNT', 'lzcnt': 'LZCNT',
-              'tzcnt': 'BMI', 'andn': 'BMI', 'bextr': 'BMI', 'blsi': 'BMI', 'blsmsk': 'BMI', 'blsr': 'BMI',
+              'andn': 'BMI', 'bextr': 'BMI', 'blsi': 'BMI', 'blsmsk': 'BMI', 'blsr': 'BMI',
               'bzhi': 'BMI2', 'pdep': 'BMI2', 'pext': 'BMI2', 'mulx': 'BMI2', 'rorx': 'BMI2', 'sarx': 'BMI2',
               'shlx': 'BMI2', 'shrx': 'BMI2', 'adcx': 'ADX', 'adox': 'ADX', 'movbe': 'MOVBE', 'crc32': 'SSE4_2',
               'tpause': 'WAITPKG', 'umwait': 'WAITPKG', 'umonitor': 'WAITPKG', 'serialize': 'SERIALIZE',
@@ -1799,6 +1802,17 @@ def insn_feature(mn, ops):
         return 'AVXVNNI'
     if re.match(r'^v?pcmp[ei]str[im]$', mn):
         return 'SSE4_2'
+    if not mn.startswith('v'):                # legacy-encoded SSE3..SSE4.2 (not part of baseline x86-64)
+        if re.match(r'^(?:pcmpgtq)$', mn):
+            return 'SSE4_2'
+        if re.match(r'^(?:ptest|pblend(?:w|vb)|blendv?p[sd]|pmulld|pmuldq|pmin(?:sb|sd|ud|uw)|pmax(?:sb|sd|ud|uw)|'
+                    r'pinsr[bdq]|pextr[bdq]|pmov[sz]x\w+|round[ps][sd]|dpp[sd]|mpsadbw|phminposuw|insertps|'
+                    r'extractps|packusdw|pcmpeqq|movntdqa)$', mn):
+            return 'SSE4_1'
+        if re.match(r'^(?:pshufb|palignr|ph(?:add|sub)(?:w|d|sw)|pabs[bwd]|psign[bwd]|pmaddubsw|pmulhrsw)$', mn):
+            return 'SSSE3'
+        if re.match(r'^(?:h(?:add|sub)p[sd]|addsubp[sd]|lddqu|movddup|movshdup|movsldup|monitor|mwait)$', mn):
+            return 'SSE3'
     if not mn.startswith('v') or not regs and 'ymmword' not in ops and 'xmmword' not in ops:
         return None
     if _GATHER.match(mn) or re.match(r'^v(?:perm2i128|inserti128|extracti128|pbroadcast|broadcasti128|permd|permq|'
@@ -1829,7 +1843,7 @@ def cpu_features(cpu):
                 continue
             if r.returncode == 0:
                 f = set(re.findall(r'#define __([A-Z0-9_]+)__ 1\b', r.stdout))
-                _FEAT_CACHE[cpu] = (f | {'SSE4_2'} if 'SSE4_2' in f else f, os.path.basename(exe))
+                _FEAT_CACHE[cpu] = (f, os.path.basename(exe))
                 break
     return _FEAT_CACHE[cpu]
 
@@ -1845,12 +1859,13 @@ def function_isa(objs):
 
 
 FEATURE_ORDER = ['AVX512F', 'AVX2', 'FMA', 'AVX', 'F16C', 'AVXVNNI', 'VAES', 'AES', 'VPCLMULQDQ', 'PCLMUL', 'SHA',
-                 'GFNI', 'SSE4_2', 'POPCNT', 'LZCNT', 'BMI', 'BMI2', 'ADX', 'MOVBE', 'MOVDIRI', 'MOVDIR64B', 'ENQCMD',
+                 'GFNI', 'SSE4_2', 'SSE4_1', 'SSSE3', 'SSE3', 'POPCNT', 'LZCNT', 'BMI', 'BMI2', 'ADX', 'MOVBE', 'MOVDIRI', 'MOVDIR64B', 'ENQCMD',
                  'WAITPKG', 'SERIALIZE', 'CLWB', 'CLFLUSHOPT', 'RDRND', 'RDSEED']
 
 
 _IMPLIES = {'AVX512F': {'AVX2', 'AVX', 'FMA', 'F16C'}, 'AVX2': {'AVX'}, 'FMA': {'AVX'}, 'VAES': {'AES'},
-            'VPCLMULQDQ': {'PCLMUL'}}
+            'VPCLMULQDQ': {'PCLMUL'}, 'AVX': {'SSE4_2', 'SSE4_1', 'SSSE3', 'SSE3'}, 'SSE4_2': {'SSE4_1', 'SSSE3', 'SSE3'},
+            'SSE4_1': {'SSSE3', 'SSE3'}, 'SSSE3': {'SSE3'}}
 
 
 def implied_away(fs):
@@ -2119,9 +2134,10 @@ def simd_hazards(objs, cfg, memops, call_names, pretty, cpu, binary_avx, returns
         have, compiler = feats
         for f, k in function_isa(objs).items():
             if f not in have:
+                what = FEATURE_CONSEQUENCE.get(f, 'faults (SIGILL) on such a CPU')
                 add(k, 'isa', 'medium', f'{feature_label(f)} instruction `{objs[k].mnemonic} {objs[k].op_str}`, but '
-                    f'-march={cpu} (as {compiler} defines it) has no {feature_label(f)}: it faults (SIGILL) on such a '
-                    'CPU unless this code is only reached behind a run-time CPU check')
+                    f'-march={cpu} (as {compiler} defines it) has no {feature_label(f)}: it {what} unless this code '
+                    'is only reached behind a run-time CPU check')
     elif cpu in NO_AVX512_CPUS:
         k5 = next((k for k, o in enumerate(objs) if cls[k] and (cls[k][0] == 'mask' or re.search(r'\bzmm\d', o.op_str) or
                                                                  '{k' in o.op_str or re.search(r'[xy]mm(1[6-9]|2\d|3[01])\b', o.op_str))), None)
@@ -2261,7 +2277,7 @@ def simd_hazards(objs, cfg, memops, call_names, pretty, cpu, binary_avx, returns
     return out
 
 
-def loop_simd_findings(loops, cfg, any_vectorised, has_calls_in):
+def loop_simd_findings(loops, cfg, any_vectorised, _unused=None):
     """Loop-level SIMD findings. -> hazards."""
     out = []
     for L in loops:
@@ -2338,7 +2354,7 @@ class MCA:
     def run(self, machine, objs, ks, cfg, budget):
         if machine not in self.TRIPLES or self.runs >= budget:
             return None
-        lines, notes = [], []
+        lines = []
         for k in sorted(ks, key=lambda k: objs[k].address):
             o = objs[k]
             mn, ops = o.mnemonic, o.op_str
@@ -4050,9 +4066,9 @@ def render_markdown(binaries, args, diff=None, checks=None):
         prods = sorted({F['producer'] for F in funcs if F.get('producer')})
         for p in prods[:3]:
             w(f'- compiler: `{p}`')
-        isa = sorted({x for F in funcs for x in F.get('isa', [])},
-                     key=lambda x: [feature_label(f) for f in FEATURE_ORDER].index(x)
-                     if x in [feature_label(f) for f in FEATURE_ORDER] else 99)
+        labels = {feature_label(f): f for f in FEATURE_ORDER}
+        used = implied_away({labels.get(x, x) for F in funcs for x in F.get('isa', [])})
+        isa = [feature_label(f) for f in sorted_features(used)]
         if isa:
             w(f'- instruction sets used beyond SSE2 (analysed functions): {", ".join(isa)}')
         if B.target_cpu:
@@ -4167,7 +4183,6 @@ def render_function_md(F, B, args):
     w('')
     if F.get('isa'):
         w(f'- instruction sets beyond SSE2: {", ".join(F["isa"])}')
-    m = func_metrics(F)
     fr = F['frame']
     w(f'- defined at {F["file"]}:{F["line"]}, 0x{F["addr"]}, {F["size"]} bytes' +
       (f', {F["heat"]["share"]:.1f}% of {F["heat"]["unit"]}' if F.get('heat') else ''))
@@ -4316,7 +4331,7 @@ SIMD (x86):
   vectorized             some loop does packed SIMD math, and no main loop is scalar FP
   min-vector-width=N     the widest loop uses at least N-bit vectors (catches SSE fallbacks: 256 for AVX2)
   max-vector-width=N     no instruction uses wider than N-bit vectors (e.g. 256: no zmm)
-  no-vector-spills       no vector register pressure: no vector spills/reloads in loops
+  no-vector-spills       no vector spills/reloads in loops, no array of vectors kept in memory
   no-gather              no gathers or scatters      no-fp-chains   no single-accumulator FP reductions
   no-avx-sse-mix         no missing vzeroupper, no legacy SSE mixed with AVX
   isa=MARCH              only instructions -march=MARCH has (e.g. isa=haswell, isa=x86-64-v3, isa=znver3);
@@ -4440,7 +4455,7 @@ def run_checks(binaries, rule_file):
                     fail('no-spills-in-loops', f, f['msg'])
                 if 'no-reloads-in-loops' in rules and k == 'reload-in-loop':
                     fail('no-reloads-in-loops', f, f['msg'])
-                if 'no-vector-spills' in rules and (k == 'vector-pressure' or (
+                if 'no-vector-spills' in rules and (k in ('vector-pressure', 'vector-array') or (
                         k in ('reload-in-loop', 'spill-in-loop') and f.get('hint') == HINTS['vector-pressure'])):
                     fail('no-vector-spills', f, f['msg'])
                 if ('vectorized' in rules or 'vectorised' in rules) and k == 'scalar-loop' and f['sev'] != 'info':
@@ -4600,7 +4615,6 @@ def render_diff_md(d):
             if a != b:
                 deltas.append(f'{k} {a}→{b}')
         out.append(f'- `{e["name"]}`: ' + (', '.join(deltas) if deltas else 'same metrics'))
-        shown = 0
         for x in e['added'][:12]:
             out.append(f'    - new: {x["kind"]} {("`" + x["var"] + "` ") if x["var"] else ""}at {x["src"]}'
                        + (f' (x{x["count"]})' if x['count'] > 1 else ''))
