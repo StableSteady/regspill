@@ -430,3 +430,106 @@ def test_pressure_hotspot_summary(builds):
     for F in doc['binaries'][0]['functions']:
         n = sum(1 for f in F['findings'] if f['kind'] in ('reload-in-loop', 'spill-in-loop'))
         assert ('pressure-hotspot' in kinds(F)) == (n >= 40), F['name']
+
+
+# ---------------------------------------------------------------- debug-info setups seen at work
+@pytest.fixture(scope='module')
+def dbg_builds(tmp_path_factory):
+    """examples/simd_heavy.cpp in the debug-info layouts that hid variables before."""
+    d = tmp_path_factory.mktemp('dbg')
+    src = os.path.join(ROOT, 'examples', 'simd_heavy.cpp')
+    flags = ['-O3', '-march=x86-64-v3', '-maes', '-mpclmul', '-mvaes', '-mvpclmulqdq', '-mmovdiri', '-mmovdir64b',
+             '-std=c++17', '-fopenmp-simd']
+    out = {}
+
+    def build(name, cxx, *extra, exe='bin'):
+        bd = d / name
+        bd.mkdir()
+        subprocess.run([cxx, *flags, *extra, src, '-o', exe], cwd=bd, check=True)
+        out[name] = str(bd / exe)
+    build('plain5', 'g++', '-g')
+    build('plain4', 'g++', '-gdwarf-4')
+    build('split5', 'g++', '-g', '-gsplit-dwarf')
+    build('split4', 'g++', '-gdwarf-4', '-gsplit-dwarf')
+    build('g1', 'g++', '-g1')
+    if shutil.which('clang++'):
+        build('clang_plain', 'clang++', '-g')
+        build('clang_split', 'clang++', '-g', '-gsplit-dwarf')
+        if shutil.which('llvm-dwp'):
+            dwp_dir = d / 'clang_dwp'
+            dwp_dir.mkdir()
+            shutil.copy(out['clang_split'], dwp_dir / 'bin')
+            subprocess.run(['llvm-dwp', '-e', 'bin', '-o', str(dwp_dir / 'bin.dwp')], cwd=d / 'clang_split', check=True)
+            out['clang_dwp'] = str(dwp_dir / 'bin')
+        build('clang_lines', 'clang++', '-gline-tables-only')
+    # a split build whose .dwo was moved away from the compile directory
+    moved = d / 'moved'
+    (moved / 'dwo').mkdir(parents=True)
+    tmpb = d / 'tmpbuild'
+    tmpb.mkdir()
+    subprocess.run(['g++', *flags, '-g', '-gsplit-dwarf', src, '-o', 'bin'], cwd=tmpb, check=True)
+    shutil.move(str(tmpb / 'bin'), str(moved / 'bin'))
+    for f in os.listdir(tmpb):
+        if f.endswith('.dwo'):
+            shutil.move(str(tmpb / f), str(moved / 'dwo' / f))
+    out['moved'] = str(moved / 'bin')
+    out['moved_dwo_dir'] = str(moved / 'dwo')
+    return out
+
+
+def _summary(doc):
+    fs = doc['binaries'][0]['functions']
+    return {F['name']: (sorted((v['name'], v['status']) for v in F['variables']),
+                        sorted((f['kind'], f['addr']) for f in F['findings'])) for F in fs}
+
+
+def test_split_dwarf_matches_plain(dbg_builds):
+    plain = _summary(model(dbg_builds['plain5'], '--no-mca'))
+    assert _summary(model(dbg_builds['split5'], '--no-mca')) == plain
+    if 'clang_split' in dbg_builds:
+        cplain = _summary(model(dbg_builds['clang_plain'], '--no-mca'))
+        assert _summary(model(dbg_builds['clang_split'], '--no-mca')) == cplain
+        if 'clang_dwp' in dbg_builds:
+            assert _summary(model(dbg_builds['clang_dwp'], '--no-mca')) == cplain
+
+
+def test_split_dwarf4_gnu(dbg_builds):
+    plain = model(dbg_builds['plain4'], '--no-mca')
+    split = model(dbg_builds['split4'], '--no-mca')
+    p, s = _summary(plain), _summary(split)
+    assert p.keys() == s.keys()
+    for k in p:
+        assert [n for n, _ in p[k][0]] == [n for n, _ in s[k][0]], k
+        assert p[k][1] == s[k][1], k          # identical findings
+
+
+def test_missing_dwo_warns_and_dwo_dir_finds_it(dbg_builds):
+    r = run(dbg_builds['moved'], '--no-mca', '--md', '-', ok=(2,))
+    assert 'WARNING: split DWARF' in r.stderr and '--dwo-dir' in r.stderr
+    doc = model(dbg_builds['moved'], '--no-mca', '--dwo-dir', dbg_builds['moved_dwo_dir'])
+    assert sum(len(F['variables']) for F in doc['binaries'][0]['functions']) > 100
+
+
+def test_no_variable_info_warns(dbg_builds):
+    for key in ('g1', 'clang_lines'):
+        if key not in dbg_builds:
+            continue
+        r = run(dbg_builds[key], '--no-mca', '--md', '-')
+        assert 'WARNING: the debug info has no variable information' in r.stderr
+        assert 'WARNING: the debug info has no variable information' in r.stdout   # also in the report
+
+
+def test_doctor_is_safe_to_share(dbg_builds):
+    out = run(dbg_builds['split5'], '--doctor', '--no-mca').stdout
+    doc = model(dbg_builds['plain5'], '--no-mca')
+    names = {F['name'].split('(')[0] for F in doc['binaries'][0]['functions']}
+    names |= {v['name'] for F in doc['binaries'][0]['functions'] for v in F['variables'] if v['kind'] != 'temporary'
+              and len(v['name']) > 3}
+    import re
+    leaked = {n for n in names if re.search(r'(?<![\w-])' + re.escape(n) + r'(?![\w-])', out)}
+    assert not leaked, leaked
+    assert not re.search(r'(?:^|[\s(`\'"=])/[A-Za-z0-9_.]', out), 'no absolute paths'
+    assert os.path.dirname(dbg_builds['split5']) not in out
+    assert 'split DWARF: 1 units loaded' in out and 'f1:' in out and 'source vars' in out
+    g1 = run(dbg_builds['g1'], '--doctor', '--no-mca').stdout
+    assert 'WARNING: the debug info has no variable information (built with -g1)' in g1

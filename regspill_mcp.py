@@ -33,6 +33,9 @@ separate .debug file). Typical flow:
 4. Drill in with asm(binary, function, around=address), variable(...), loops(...), frame(...),
    where_is(binary, address) for an address from a perf report, struct_layout(binary, name).
 5. diff(old, new) to compare two builds; check(binary, rules) for CI-style rules.
+If results look incomplete (only compiler temporaries, no variables, no functions), read the notes from
+open_binary and run doctor(binary): -g1/-gline-tables-only builds have no variable info; split DWARF needs the
+.dwo files or a .dwp (dwo_dirs / dwp options).
 SIMD (x86, SSE..AVX2, AES-NI/VAES, PCLMULQDQ/VPCLMULQDQ, MOVDIRI/MOVDIR64B, AVX-512): function_report lists the
 extensions each function uses; loops() shows vector width, vectorised or not, shuffles, AES/CLMUL streams. Issues
 include vector register pressure, arrays of vectors left in memory, serial FP reductions and AES/CLMUL chains,
@@ -57,6 +60,9 @@ TOOLS = [
          'binary': S_BIN,
          'debug_file': {'type': 'string', 'description': 'separate debug file (default: build-id/debuglink lookup)'},
          'debug_dirs': {'type': 'array', 'items': {'type': 'string'}, 'description': 'extra debug-file directories'},
+         'dwo_dirs': {'type': 'array', 'items': {'type': 'string'},
+                      'description': 'split DWARF: directories with the .dwo files, if not in the recorded compile dir'},
+         'dwp': {'type': 'string', 'description': 'split DWARF package (default: BINARY.dwp next to the binary)'},
          'perf': {'type': 'string', 'description': 'perf.data recorded from this binary'},
          'perf_script': {'type': 'string', 'description': 'text from perf script --no-demangle -F ip,sym,symoff,dso'},
          'callgrind': {'type': 'string', 'description': 'callgrind.out from --dump-instr=yes --demangle=no'},
@@ -67,6 +73,11 @@ TOOLS = [
          'source_dirs': {'type': 'array', 'items': {'type': 'string'}, 'description': 'dirs to find sources in'},
          'include_system': {'type': 'boolean', 'description': 'include system-header functions and std types'},
      }, ['binary'])},
+    {'name': 'doctor',
+     'description': 'Diagnose why results look incomplete (e.g. only compiler temporaries, no variables): debug-info '
+                    'format, split DWARF, -g level, variable coverage, and a sample analysis. Output contains no '
+                    'function/variable names, paths or source, so it can be shared.',
+     'inputSchema': _schema({'binary': S_BIN}, ['binary'])},
     {'name': 'list_functions',
      'description': 'List functions with code (demangled), address, size and profile share.',
      'inputSchema': _schema({
@@ -174,7 +185,8 @@ class Session:
         if ent:
             ent['B'].close()
         args = R.default_args(
-            debug_file=o.get('debug_file'), debug_dir=o.get('debug_dirs'), perf=o.get('perf'),
+            debug_file=o.get('debug_file'), debug_dir=o.get('debug_dirs'), dwo_dir=o.get('dwo_dirs'), dwp=o.get('dwp'),
+            perf=o.get('perf'),
             perf_script=o.get('perf_script'), callgrind=o.get('callgrind'), profile_name=o.get('profile_name'),
             mcpu=o.get('mcpu'), no_mca=not o.get('mca', True), substitute_path=o.get('substitute_paths'),
             source_dir=o.get('source_dirs'), all=bool(o.get('include_system')))
@@ -267,6 +279,10 @@ def t_open_binary(S, a):
     if B.heat:
         out.append(f'- profile: {B.heat.source}: {B.heat.total_bin} of {B.heat.total_all} {B.heat.unit} in this binary')
     out.append(f'- llvm-mca: {B.mca.cpu_name}' if B.mca else '- llvm-mca: off')
+    if not ent.get('warned'):
+        ent['warned'] = True
+        for w in B.debug_info_warnings():
+            B.notes.insert(0, w)
     for n in B.notes:
         out.append(f'- note: {n}')
     out.append(f'- {len(funcs)} functions with code' + ('' if ent['args'].all else ' (system-header functions hidden)'))
@@ -620,7 +636,18 @@ def t_check(S, a):
     return '\n'.join(out)
 
 
-HANDLERS = {'open_binary': t_open_binary, 'list_functions': t_list_functions, 'function_report': t_function_report,
+def t_doctor(S, a):
+    path = a.get('binary')
+    rp = os.path.realpath(os.path.expanduser(path or ''))
+    if not os.path.isfile(rp):
+        raise ToolError(f'{path}: no such file')
+    o = S.opts.get(rp, {})
+    args = R.default_args(debug_file=o.get('debug_file'), debug_dir=o.get('debug_dirs'), dwo_dir=o.get('dwo_dirs'),
+                          dwp=o.get('dwp'), no_mca=True, mcpu=o.get('mcpu'), all=bool(o.get('include_system')))
+    return R.doctor(rp, args)
+
+
+HANDLERS = {'doctor': t_doctor, 'open_binary': t_open_binary, 'list_functions': t_list_functions, 'function_report': t_function_report,
             'issues': t_issues, 'asm': t_asm, 'variable': t_variable, 'loops': t_loops, 'frame': t_frame,
             'struct_layout': t_struct_layout, 'where_is': t_where_is, 'diff': t_diff, 'check': t_check}
 

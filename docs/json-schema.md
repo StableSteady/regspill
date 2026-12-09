@@ -12,7 +12,8 @@ relative to the CFA (the caller's stack pointer before the call; locals are nega
 }
 ```
 
-**Binary**: `path`, `debug_file` (null if in the binary), `build_id`, `arch`, `notes` [str],
+**Binary**: `path`, `debug_file` (null if in the binary), `build_id`, `arch`, `notes` [str] (lines starting
+`WARNING:` mean results are incomplete: no variable info, missing `.dwo` files, ...),
 `profile` {`source`, `unit` ("samples" | "instructions executed"), `total`, `in_binary`} or null,
 `mcpu`, `functions` [Function], `types` {key: Struct}.
 

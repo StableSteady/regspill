@@ -24,6 +24,7 @@ Requires: pip install pyelftools capstone. Optional: llvm-mca (LLVM), perf, valg
 """
 import argparse
 import bisect
+import struct
 import fnmatch
 import json
 import math
@@ -306,8 +307,233 @@ class Classifier:
 # --------------------------------------------------------------------------
 # DWARF helpers
 # --------------------------------------------------------------------------
+# ==========================================================================
+# Split DWARF (-gsplit-dwarf): the binary has skeleton units; variables, types and location lists live in
+# .dwo files (one per object) or a .dwp package. pyelftools reads the sections but not the units' implicit
+# bases, which come from the skeleton (addresses) or the .dwo section headers (strings, loclists, rnglists).
+# ==========================================================================
+import io as _io
+from elftools.dwarf import die as _pe_die, dwarf_util as _pe_util, dwarfinfo as _pe_dwi
+from elftools.dwarf.dwarfinfo import DWARFInfo, DebugSectionDescriptor
+
+_pe_orig_base = _pe_util._get_base_offset
+
+
+def _rs_get_base_offset(cu, name):
+    bases = getattr(cu, '_rs_bases', None)
+    if bases and name in bases and name not in cu.get_top_DIE().attributes:
+        return bases[name]
+    return _pe_orig_base(cu, name)
+
+
+for _m in (_pe_die, _pe_util, _pe_dwi):
+    if hasattr(_m, '_get_base_offset'):
+        _m._get_base_offset = _rs_get_base_offset
+
+# DWARF 4 split units (GCC < 11 default, -gdwarf-4 -gsplit-dwarf) use GNU forms pyelftools cannot parse
+from elftools.dwarf import structs as _pe_structs
+_pe_orig_forms = _pe_structs.DWARFStructs._create_dw_form
+
+
+def _rs_create_dw_form(self):
+    _pe_orig_forms(self)
+    self.Dwarf_dw_form.setdefault('DW_FORM_GNU_str_index', self.the_Dwarf_uleb128)
+    self.Dwarf_dw_form.setdefault('DW_FORM_GNU_addr_index', self.the_Dwarf_uleb128)
+
+
+_pe_structs.DWARFStructs._create_dw_form = _rs_create_dw_form
+_pe_orig_translate = _pe_die.DIE._translate_attr_value
+
+
+def _rs_translate_attr_value(self, form, raw_value):
+    if form == 'DW_FORM_GNU_str_index' and self.dwarfinfo.debug_str_offsets_sec is not None:
+        size = 8 if self.cu.structs.dwarf_format == 64 else 4
+        off = struct_parse(self.cu.structs.the_Dwarf_offset, self.dwarfinfo.debug_str_offsets_sec.stream,
+                           raw_value * size)
+        return self.dwarfinfo.get_string_from_table(off)
+    if form == 'DW_FORM_GNU_addr_index':
+        return self.cu.dwarfinfo.get_addr(self.cu, raw_value)
+    return _pe_orig_translate(self, form, raw_value)
+
+
+_pe_die.DIE._translate_attr_value = _rs_translate_attr_value
+from elftools.common.utils import struct_parse
+
+DWO_SECTIONS = {'info': '.debug_info.dwo', 'abbrev': '.debug_abbrev.dwo', 'str': '.debug_str.dwo',
+                'str_offsets': '.debug_str_offsets.dwo', 'loclists': '.debug_loclists.dwo',
+                'rnglists': '.debug_rnglists.dwo', 'line': '.debug_line.dwo', 'loc': '.debug_loc.dwo'}
+# .debug_cu_index section ids: DWARF 5 / GNU version 2
+_DWP_IDS_V5 = {1: 'info', 3: 'abbrev', 4: 'line', 5: 'loclists', 6: 'str_offsets', 8: 'rnglists'}
+_DWP_IDS_V2 = {1: 'info', 3: 'abbrev', 4: 'line', 5: 'loc', 6: 'str_offsets'}
+
+
+def _sec_desc(name, data):
+    return DebugSectionDescriptor(stream=_io.BytesIO(data), name=name, global_offset=0, size=len(data), address=0)
+
+
+def _make_dwo_info(main_dw, secs):
+    """DWARFInfo for one split unit from its section bytes ({'info': b'...', ...})."""
+    g = lambda k, n: _sec_desc(n, secs[k]) if secs.get(k) else None
+    return DWARFInfo(config=main_dw.config,
+                     debug_info_sec=g('info', '.debug_info'), debug_aranges_sec=None,
+                     debug_abbrev_sec=g('abbrev', '.debug_abbrev'), debug_frame_sec=None, eh_frame_sec=None,
+                     debug_str_sec=g('str', '.debug_str'), debug_loc_sec=g('loc', '.debug_loc'),
+                     debug_ranges_sec=None, debug_line_sec=g('line', '.debug_line'), debug_pubtypes_sec=None,
+                     debug_pubnames_sec=None, debug_addr_sec=main_dw.debug_addr_sec,
+                     debug_str_offsets_sec=g('str_offsets', '.debug_str_offsets'), debug_line_str_sec=None,
+                     debug_loclists_sec=g('loclists', '.debug_loclists'),
+                     debug_rnglists_sec=g('rnglists', '.debug_rnglists'), debug_sup_sec=None,
+                     gnu_debugaltlink_sec=None, debug_types_sec=None)
+
+
+def _read_dwp_index(elf):
+    """-> {dwo_id: {section kind: (offset, size)}} from a .dwp's .debug_cu_index."""
+    sec = elf.get_section_by_name('.debug_cu_index')
+    if sec is None:
+        return {}
+    d = sec.data()
+    le = '<' if elf.little_endian else '>'
+    ver = struct.unpack_from(le + 'I', d, 0)[0] & 0xffff
+    ncols, nunits, nslots = struct.unpack_from(le + 'III', d, 4)
+    ids = _DWP_IDS_V5 if ver == 5 else _DWP_IDS_V2
+    p = 16
+    sigs = struct.unpack_from(le + f'{nslots}Q', d, p)
+    p += 8 * nslots
+    rows = struct.unpack_from(le + f'{nslots}I', d, p)
+    p += 4 * nslots
+    cols = struct.unpack_from(le + f'{ncols}I', d, p)
+    p += 4 * ncols
+    offs = struct.unpack_from(le + f'{nunits * ncols}I', d, p)
+    p += 4 * nunits * ncols
+    sizes = struct.unpack_from(le + f'{nunits * ncols}I', d, p)
+    out = {}
+    for sig, row in zip(sigs, rows):
+        if row == 0:
+            continue
+        r = row - 1
+        out[sig] = {ids[c]: (offs[r * ncols + j], sizes[r * ncols + j]) for j, c in enumerate(cols) if c in ids}
+    return out
+
+
+class SplitDwarf:
+    """Finds and loads the split units for a binary's skeleton CUs."""
+    def __init__(self, main_dw, search_dirs, dwp_paths):
+        self.main_dw = main_dw
+        self.search_dirs = [d for d in search_dirs if d]
+        self.dwp_paths = [p for p in dwp_paths if p]
+        self.missing, self.loaded, self.errors, self.sources = [], 0, [], set()
+        self._dwp = None
+        self._files = []          # keep file objects alive
+
+    @staticmethod
+    def dwo_name(cu):
+        a = cu.get_top_DIE().attributes
+        v = a.get('DW_AT_dwo_name') or a.get('DW_AT_GNU_dwo_name')
+        return v.value.decode(errors='replace') if v is not None and isinstance(v.value, bytes) else (v.value if v else None)
+
+    @staticmethod
+    def dwo_id(cu):
+        if 'dwo_id' in cu.header:
+            return cu.header['dwo_id']
+        v = cu.get_top_DIE().attributes.get('DW_AT_GNU_dwo_id')
+        return v.value if v is not None else None
+
+    def _open(self, path):
+        f = open(path, 'rb')
+        self._files.append(f)
+        return ELFFile(f)
+
+    def _dwp_index(self):
+        if self._dwp is None:
+            self._dwp = (None, {})
+            for p in self.dwp_paths:
+                if os.path.isfile(p):
+                    try:
+                        elf = self._open(p)
+                        self._dwp = (elf, _read_dwp_index(elf))
+                        # read each section once (a .dwp can hold thousands of units)
+                        self._dwp_data = {kind: sec.data() for kind, sname in DWO_SECTIONS.items()
+                                          for sec in [elf.get_section_by_name(sname)] if sec is not None}
+                        self.sources.add(p)
+                        break
+                    except Exception as exc:
+                        self.errors.append(f'{p}: {exc}')
+        return self._dwp
+
+    def _candidates(self, name, comp_dir):
+        c = []
+        if os.path.isabs(name):
+            c.append(name)
+        elif comp_dir:
+            c.append(os.path.join(comp_dir, name))
+        for d in self.search_dirs:
+            c += [os.path.join(d, name), os.path.join(d, os.path.basename(name))]
+        seen, out = set(), []
+        for x in c:
+            if x not in seen:
+                seen.add(x)
+                out.append(x)
+        return out
+
+    def load(self, skel):
+        """Split CU for a skeleton CU, or None."""
+        name, did = self.dwo_name(skel), self.dwo_id(skel)
+        top = skel.get_top_DIE().attributes
+        cd = top.get('DW_AT_comp_dir')
+        comp_dir = cd.value.decode(errors='replace') if cd is not None and isinstance(cd.value, bytes) else ''
+        secs = None
+        elf, index = self._dwp_index()
+        if elf is not None and did in index:
+            secs = {}
+            for kind, data in self._dwp_data.items():
+                if kind in index[did]:
+                    off, size = index[did][kind]
+                    secs[kind] = data[off:off + size]
+                elif kind == 'str':
+                    secs[kind] = data            # shared by all units; str_offsets point into it
+        if secs is None and name:
+            for path in self._candidates(name, comp_dir):
+                if os.path.isfile(path):
+                    try:
+                        elf2 = self._open(path)
+                        secs = {}
+                        for kind, sname in DWO_SECTIONS.items():
+                            sec = elf2.get_section_by_name(sname)
+                            if sec is not None:
+                                secs[kind] = sec.data()
+                        self.sources.add(path)
+                    except Exception as exc:
+                        self.errors.append(f'{path}: {exc}')
+                        secs = None
+                    break
+        if not secs or not secs.get('info'):
+            self.missing.append(name or f'dwo_id {did:#x}' if did is not None else '?')
+            return None
+        try:
+            info = _make_dwo_info(self.main_dw, secs)
+            addr_base = top.get('DW_AT_addr_base') or top.get('DW_AT_GNU_addr_base')
+            rng_base = top.get('DW_AT_GNU_ranges_base')
+            for cu in info.iter_CUs():
+                if did is not None and self.dwo_id(cu) not in (did, None):
+                    continue
+                hdr64 = cu.structs.dwarf_format == 64
+                cu._rs_bases = {'DW_AT_addr_base': addr_base.value if addr_base is not None else 0,
+                                'DW_AT_str_offsets_base': 16 if hdr64 else 8,
+                                'DW_AT_loclists_base': 20 if hdr64 else 12,
+                                'DW_AT_rnglists_base': 20 if hdr64 else 12}
+                cu._rs_skel = skel
+                cu._rs_gnu = cu['version'] < 5          # DWARF 4 GNU split: own loclist and ranges rules
+                cu._rs_ranges_base = rng_base.value if rng_base is not None else 0
+                self.loaded += 1
+                return cu
+        except Exception as exc:
+            self.errors.append(f'{name}: {exc}')
+        self.missing.append(name or '?')
+        return None
+
+
 class Dwarf:
-    def __init__(self, dwarf_elf, code_elf=None):
+    def __init__(self, dwarf_elf, code_elf=None, dwo_dirs=(), dwp=None, binary_path=None, debug_path=None):
         self.elf = code_elf or dwarf_elf      # code bytes come from here
         self.dwarf_elf = dwarf_elf            # .debug_* sections come from here
         self.dw = dwarf_elf.get_dwarf_info()
@@ -316,6 +542,115 @@ class Dwarf:
         self._lines = {}
         self._files = {}
         self._src_cache = {}
+        self._per_info = {}
+        dirs = list(dwo_dirs)
+        dwps = [dwp] if dwp else []
+        for p in (binary_path, debug_path):
+            if p:
+                dirs.append(os.path.dirname(os.path.abspath(p)))
+                dwps.append(p + '.dwp')
+                if p.endswith('.debug'):
+                    dwps.append(p[:-len('.debug')] + '.dwp')
+        self.split = SplitDwarf(self.dw, dirs, dwps)
+        self._units = None
+
+    def iter_CUs(self):
+        """Compilation units with their DIEs: split units replace their skeletons when found."""
+        if self._units is None:
+            units = []
+            for cu in self.dw.iter_CUs():
+                top = cu.get_top_DIE()
+                is_skel = cu.header.get('unit_type') == 'DW_UT_skeleton' or top.tag == 'DW_TAG_skeleton_unit' or \
+                    ('DW_AT_GNU_dwo_name' in top.attributes and not top.has_children)
+                if is_skel:
+                    sub = self.split.load(cu)
+                    if sub is not None:
+                        units.append(sub)
+                        continue
+                units.append(cu)
+            self._units = units
+        return iter(self._units)
+
+    def parse_location(self, attr, die):
+        """Location expression or list for an attribute (handles DWARF 4 GNU split location lists)."""
+        cu = die.cu
+        if getattr(cu, '_rs_gnu', False) and attr.form in ('DW_FORM_sec_offset', 'DW_FORM_data4'):
+            return self._gnu_split_loclist(cu, attr.value)
+        return self.loc_parser_for(cu).parse_from_attribute(attr, cu['version'], die)
+
+    def _gnu_split_loclist(self, cu, offset):
+        """Entries of a .debug_loc.dwo list in the pre-DWARF-5 GNU split format."""
+        sec = cu.dwarfinfo.debug_loc_sec
+        if sec is None:
+            return []
+        data = sec.stream.getvalue() if hasattr(sec.stream, 'getvalue') else b''
+        out, p = [], offset
+
+        def uleb(p):
+            v = sh = 0
+            while True:
+                b = data[p]
+                p += 1
+                v |= (b & 0x7f) << sh
+                sh += 7
+                if b < 0x80:
+                    return v, p
+        le = '<' if cu.dwarfinfo.config.little_endian else '>'
+        while p < len(data):
+            start = p
+            kind = data[p]
+            p += 1
+            if kind == 0:                         # end of list
+                break
+            if kind == 1:                         # base address selection (index)
+                idx, p = uleb(p)
+                out.append(BaseAddressEntry(start, p - start, cu.dwarfinfo.get_addr(cu, idx)))
+                continue
+            if kind == 2:                         # start/end indexes
+                i0, p = uleb(p)
+                i1, p = uleb(p)
+                lo, hi = cu.dwarfinfo.get_addr(cu, i0), cu.dwarfinfo.get_addr(cu, i1)
+            elif kind == 3:                       # start index + 32-bit length
+                i0, p = uleb(p)
+                ln = struct.unpack_from(le + 'I', data, p)[0]
+                p += 4
+                lo = cu.dwarfinfo.get_addr(cu, i0)
+                hi = lo + ln if ln < 0x80000000 else lo       # GCC writes -1 for an empty range
+            elif kind == 4:                       # offset pair (relative to the base)
+                lo = struct.unpack_from(le + 'I', data, p)[0]
+                hi = struct.unpack_from(le + 'I', data, p + 4)[0]
+                p += 8
+                n = struct.unpack_from(le + 'H', data, p)[0]
+                expr = list(data[p + 2:p + 2 + n])
+                p += 2 + n
+                out.append(LocationEntry(start, p - start, lo, hi, expr, False))
+                continue
+            else:
+                break
+            n = struct.unpack_from(le + 'H', data, p)[0]
+            expr = list(data[p + 2:p + 2 + n])
+            p += 2 + n
+            out.append(LocationEntry(start, p - start, lo, hi, expr, True))
+        return out
+
+    def loc_parser_for(self, cu):
+        info = cu.dwarfinfo
+        if info is self.dw:
+            return self.loc_parser
+        if id(info) not in self._per_info:
+            self._per_info[id(info)] = (LocationParser(info.location_lists()), info.range_lists())
+        return self._per_info[id(info)][0]
+
+    def range_lists_for(self, cu):
+        info = cu.dwarfinfo
+        if info is self.dw:
+            return self.range_lists
+        self.loc_parser_for(cu)
+        return self._per_info[id(info)][1]
+
+    @staticmethod
+    def skel(cu):
+        return getattr(cu, '_rs_skel', None) or cu
 
     # --- addresses ---------------------------------------------------------
     @staticmethod
@@ -325,6 +660,9 @@ class Dwarf:
 
     def cu_base(self, cu):
         top = cu.get_top_DIE()
+        if 'DW_AT_low_pc' not in top.attributes and getattr(cu, '_rs_skel', None) is not None:
+            top = cu._rs_skel.get_top_DIE()
+            cu = cu._rs_skel
         a = top.attributes.get('DW_AT_low_pc')
         return self.addr(cu, a) if a else 0
 
@@ -336,10 +674,14 @@ class Dwarf:
             hp = a['DW_AT_high_pc']
             hi = self.addr(cu, hp) if hp.form.startswith('DW_FORM_addr') else lo + hp.value
             return [(lo, hi)]
-        if 'DW_AT_ranges' in a and self.range_lists is not None:
-            off = a['DW_AT_ranges'].value   # pyelftools resolves DW_FORM_rnglistx to a section offset
+        rl = self.range_lists_for(cu) if 'DW_AT_ranges' in a else None
+        rcu, off_add = cu, 0
+        if getattr(cu, '_rs_gnu', False):
+            rl, rcu, off_add = self.range_lists, cu._rs_skel, cu._rs_ranges_base
+        if 'DW_AT_ranges' in a and rl is not None:
+            off = a['DW_AT_ranges'].value + off_add   # pyelftools resolves DW_FORM_rnglistx to a section offset
             out, base = [], self.cu_base(cu)
-            for e in self.range_lists.get_range_list_at_offset(off, cu=cu):
+            for e in rl.get_range_list_at_offset(off, cu=rcu):
                 if isinstance(e, RangeBaseEntry):
                     base = e.base_address
                 elif isinstance(e, RangeEntry):
@@ -386,15 +728,30 @@ class Dwarf:
 
     # --- source files & lines ---------------------------------------------
     def _file_table(self, cu):
-        if cu.cu_offset in self._files:
-            return self._files[cu.cu_offset]
-        lp = self.dw.line_program_for_CU(cu)
+        key = (id(cu.dwarfinfo), cu.cu_offset)
+        if key in self._files:
+            return self._files[key]
+        if getattr(cu, '_rs_skel', None) is not None:
+            lp = None
+            if cu.dwarfinfo.debug_line_sec is not None:
+                try:
+                    lp = cu.dwarfinfo._parse_line_program_at_offset(0, cu.structs)
+                except Exception:
+                    lp = None
+            if lp is None:
+                table = self._file_table(cu._rs_skel)
+                self._files[key] = table
+                return table
+            cu_for_dir = cu._rs_skel
+        else:
+            lp = self.dw.line_program_for_CU(cu)
+            cu_for_dir = cu
         table = {}
         if lp is not None:
             v5 = lp.header.version >= 5
             dirs = [d.decode(errors='replace') if isinstance(d, bytes) else d
                     for d in lp.header.include_directory]
-            comp_dir = cu.get_top_DIE().attributes.get('DW_AT_comp_dir')
+            comp_dir = cu_for_dir.get_top_DIE().attributes.get('DW_AT_comp_dir')
             comp_dir = comp_dir.value.decode(errors='replace') if comp_dir else ''
             for i, fe in enumerate(lp.header.file_entry):
                 name = fe.name.decode(errors='replace') if isinstance(fe.name, bytes) else fe.name
@@ -407,13 +764,14 @@ class Dwarf:
                     d = os.path.join(comp_dir, d)
                 full = name if os.path.isabs(name) else os.path.join(d, name)
                 table[i if v5 else i + 1] = full
-        self._files[cu.cu_offset] = table
+        self._files[key] = table
         return table
 
     def file_name(self, cu, idx):
         return self._file_table(cu).get(idx)
 
     def _line_table(self, cu):
+        cu = self.skel(cu)                   # the address -> line table lives with the skeleton
         if cu.cu_offset in self._lines:
             return self._lines[cu.cu_offset]
         rows = []
@@ -844,7 +1202,7 @@ def _analyze_var(dw, cls, die, scope_die, inlined_from):
             info.bytes[GONE] = scope_size or 1
         return info
 
-    loc = dw.loc_parser.parse_from_attribute(attr, cu['version'], die)
+    loc = dw.parse_location(attr, die)
     if isinstance(loc, LocationExpr):
         l = cls.classify(cls.parse(loc.loc_expr))
         info.entries.append((None, None, l))
@@ -866,6 +1224,13 @@ def _analyze_var(dw, cls, die, scope_die, inlined_from):
         else:
             lo, hi = base + e.begin_offset, base + e.end_offset
         l = cls.classify(cls.parse(e.loc_expr))
+        if lo is not None and hi is not None and hi - lo > 0x1000000 and scope:
+            # an absurd range (a -1 length in GCC's split DWARF 4, a broken list) must not turn into gigabytes of
+            # "gone" or of register: clip it to the variable's scope
+            slo, shi = min(a for a, _ in scope), max(b for _, b in scope)
+            lo, hi = max(lo, slo), min(hi, shi)
+            if hi <= lo:
+                continue
         info.entries.append((lo, hi, l))
         if lo is not None and hi > lo:
             info.bytes[l.kind] += hi - lo
@@ -934,7 +1299,7 @@ def is_system(path):
 
 def collect_functions(dw, include_system):
     funcs = []
-    for cu in dw.dw.iter_CUs():
+    for cu in dw.iter_CUs():
         for die in cu.get_top_DIE().iter_children():
             stack = [die]
             while stack:   # functions can sit inside namespaces / classes
@@ -3616,7 +3981,9 @@ class Binary:
         self.machine = self.elf['e_machine']
         self.regnames, self.stackregs = ARCHES.get(self.machine, ({}, set()))
         self.fam = reg_families(self.machine, self.regnames)
-        self.dw = Dwarf(self.dwarf_elf, self.elf)
+        self.dw = Dwarf(self.dwarf_elf, self.elf, dwo_dirs=getattr(args, 'dwo_dir', None) or [],
+                        dwp=getattr(args, 'dwp', None), binary_path=path,
+                        debug_path=getattr(self, 'debug_file', None))
         self.dw.substitutions = [tuple(x.split('=', 1)) for x in (getattr(args, 'substitute_path', None) or [])
                                  if '=' in x]
         self.dw.source_dirs = list(getattr(args, 'source_dir', None) or [])
@@ -3700,7 +4067,7 @@ class Binary:
         if not hasattr(self, '_avx'):
             self._avx = False
             try:
-                for cu in self.dw.dw.iter_CUs():
+                for cu in self.dw.iter_CUs():
                     p = cu.get_top_DIE().attributes.get('DW_AT_producer')
                     if p and _AVX_FLAGS.search(p.value.decode(errors='replace')):
                         self._avx = True
@@ -3792,6 +4159,126 @@ class Binary:
         self.attach_types(out, args)
         return out
 
+    def debug_stats(self, budget_s=20.0, max_cus=400):
+        """Counts that say how complete the debug info is, without names or paths. Bounded in time."""
+        import time
+        t0 = time.time()
+        st = defaultdict(int)
+        st['versions'] = defaultdict(int)
+        st['unit_types'] = defaultdict(int)
+        st['loc_forms'] = defaultdict(int)
+        prods = defaultdict(int)
+        for cu in self.dw.dw.iter_CUs():
+            st['units'] += 1
+            st['versions'][cu['version']] += 1
+            st['unit_types'][cu.header.get('unit_type') or 'DW_UT_compile'] += 1
+            try:
+                p = cu.get_top_DIE().attributes.get('DW_AT_producer')
+                if p is not None:
+                    prods[p.value.decode(errors='replace') if isinstance(p.value, bytes) else str(p.value)] += 1
+            except Exception:
+                st['bad_units'] += 1
+        concrete = {}
+
+        def is_concrete(d):
+            """Inside code (a function with addresses or an inlined call), not an abstract/declaration copy."""
+            par = d.get_parent()
+            chain = []
+            while par is not None and par.offset not in concrete:
+                if par.tag == 'DW_TAG_inlined_subroutine':
+                    concrete[par.offset] = True
+                    break
+                if par.tag == 'DW_TAG_subprogram':
+                    concrete[par.offset] = 'DW_AT_low_pc' in par.attributes or 'DW_AT_ranges' in par.attributes
+                    break
+                if par.tag in ('DW_TAG_compile_unit', 'DW_TAG_skeleton_unit', 'DW_TAG_namespace',
+                               'DW_TAG_class_type', 'DW_TAG_structure_type'):
+                    concrete[par.offset] = False
+                    break
+                chain.append(par)
+                par = par.get_parent()
+            res = concrete.get(par.offset, False) if par is not None else False
+            for c in chain:
+                concrete[c.offset] = res
+            return res
+        for cu in self.dw.iter_CUs():
+            if st['scanned_units'] >= max_cus or time.time() - t0 > budget_s:
+                st['partial'] = 1
+                break
+            st['scanned_units'] += 1
+            if getattr(cu, '_rs_skel', None) is not None:
+                st['split_units_loaded'] += 1
+            try:
+                for d in cu.iter_DIEs():
+                    t, a = d.tag, d.attributes
+                    if t == 'DW_TAG_subprogram' and ('DW_AT_low_pc' in a or 'DW_AT_ranges' in a):
+                        st['functions_with_code'] += 1
+                    elif t == 'DW_TAG_inlined_subroutine':
+                        st['inlined_calls'] += 1
+                    elif t in ('DW_TAG_variable', 'DW_TAG_formal_parameter'):
+                        if 'DW_AT_declaration' in a or not is_concrete(d):
+                            continue
+                        st['variables'] += 1
+                        if 'DW_AT_location' in a:
+                            st['with_location'] += 1
+                            st['loc_forms'][a['DW_AT_location'].form] += 1
+                        elif 'DW_AT_const_value' in a:
+                            st['with_const'] += 1
+            except Exception as exc:
+                st['bad_units'] += 1
+                st['last_error'] = type(exc).__name__
+        st['producers'] = dict(prods)
+        st['seconds'] = round(time.time() - t0, 1)
+        return st
+
+    def debug_info_warnings(self, funcs=None):
+        """Problems with the debug info that make results incomplete, as plain sentences. Each starts with
+        'WARNING:' when results are badly affected. Without analysed functions, a quick scan decides."""
+        out = []
+        if funcs is None:
+            st = self.debug_stats(budget_s=8, max_cus=200)
+            fake_vars = [{'segs': [1]}] * st['with_location'] + [{'segs': []}] * (st['variables'] - st['with_location'])
+            funcs = [{'vars': fake_vars}] if st['functions_with_code'] else []
+        sp = self.dw.split
+        if sp.missing:
+            ex = ', '.join(sorted(set(sp.missing))[:3])
+            out.append(f'WARNING: split DWARF: {len(sp.missing)} of {len(sp.missing) + sp.loaded} units have no '
+                       f'.dwo found (e.g. {ex}); their functions have no variables. Looked in the compile directory '
+                       'recorded in the binary and next to the binary/debug file. Pass --dwo-dir DIR (repeatable) or '
+                       '--dwp FILE.')
+        for e in sp.errors[:3]:
+            out.append(f'split DWARF: could not read {e}')
+        prods = set()
+        try:
+            for cu in self.dw.dw.iter_CUs():
+                p = cu.get_top_DIE().attributes.get('DW_AT_producer')
+                if p is not None:
+                    prods.add(p.value.decode(errors='replace') if isinstance(p.value, bytes) else str(p.value))
+        except Exception:
+            pass
+        flags = ' '.join(prods)
+        nfun = len(funcs)
+        src_vars = [v for F in funcs for v in F['vars'] if not v.get('tmp')]
+        located = [v for v in src_vars if v['segs']]
+        low_g = re.search(r'(?<!\S)-g(?:1|mlt|line-tables-only|line-directives-only)\b', flags)
+        if nfun and not src_vars:
+            out.append('WARNING: the debug info has no variable information' +
+                       (f' (built with {low_g.group(0)})' if low_g else ' (e.g. built with -g1 or -gline-tables-only)') +
+                       ': only compiler temporaries (stack slots without a source variable) can be shown, so most '
+                       'spills and reloads are invisible. Rebuild with -g, or -g2 (-g does not change the generated '
+                       'code; keep it out of the shipped binary with objcopy --only-keep-debug or -gsplit-dwarf).')
+        elif low_g:
+            out.append(f'WARNING: some code was built with {low_g.group(0)}: functions from it show no variables.')
+        elif '-fno-var-tracking' in flags:
+            out.append('some code was built with -fno-var-tracking: most variables have no location after the first '
+                       'instructions of their scope and are shown as GONE; rebuild without it for full results')
+        elif src_vars and len(located) < 0.3 * len(src_vars):
+            out.append(f'only {len(located)} of {len(src_vars)} source variables have any location in the debug info'
+                       + (' (built with -fno-var-tracking)' if '-fno-var-tracking' in flags else
+                          ' (e.g. -fno-var-tracking, very old GCC, or heavily optimised code)') +
+                       ': variables without one are shown as GONE')
+        return out
+
     def attach_types(self, funcs, args):
         table = {}
         for F in funcs:
@@ -3812,7 +4299,7 @@ class Binary:
                         keys.append(key)
             F['types'] = keys
         for want in (args.struct or []):
-            for cu in self.dw.dw.iter_CUs():
+            for cu in self.dw.iter_CUs():
                 for die in cu.iter_DIEs():
                     if die.tag in RECORD_TAGS and 'DW_AT_byte_size' in die.attributes and \
                             'DW_AT_declaration' not in die.attributes:
@@ -5422,6 +5909,127 @@ for LLMs and agents: prefer --md (ranked findings with source lines and asm cont
 and --md-asm-limit bound the size. Exit codes: 0 ok, 1 check failed, 2 no usable debug info / bad input."""
 
 
+_SAFE_FLAG = re.compile(r'^-(?:O\S*|g\S*|std=\S+|march=\S+|mtune=\S+|m(?:no-)?[a-z0-9.-]+|f(?:no-)?[a-z0-9-]+'
+                        r'(?:=[A-Za-z0-9_.-]+)?)$')
+
+
+def _safe_producer(p):
+    """Compiler name/version and code-generation flags only: no paths, -D/-I, or path-like values."""
+    toks = p.split()
+    head = []
+    for t in toks:
+        if t.startswith('-'):
+            break
+        head.append(t)
+    flags = [t for t in toks if _SAFE_FLAG.match(t) and '/' not in t and 'prefix-map' not in t and
+             not t.startswith(('-fprofile', '-fdebug', '-fmacro', '-ffile', '-frandom-seed', '-fplugin'))]
+    return ' '.join(head[:4] + flags)
+
+
+def doctor(path, args):
+    """Diagnostic report safe to share: no symbol names, paths or source. -> text."""
+    import platform
+    import time
+    import traceback
+    out = []
+    w = out.append
+    w('regspill doctor report (contains no function/variable names, paths or source code)')
+    try:
+        import capstone
+        cs_v = capstone.__version__
+    except Exception:
+        cs_v = '?'
+    try:
+        import elftools
+        pe_v = elftools.__version__
+    except Exception:
+        pe_v = '?'
+    w(f'- tool: schema {SCHEMA}, python {platform.python_version()}, pyelftools {pe_v}, capstone {cs_v}, '
+      f'llvm-mca {"yes" if shutil.which(getattr(args, "mca_bin", None) or "llvm-mca") else "no"}, '
+      f'compilers for CPU features: {", ".join(c for c in ("clang", "gcc") if shutil.which(c)) or "none"}')
+
+    def where(e):
+        tb = traceback.extract_tb(e.__traceback__)
+        own = [f for f in tb if os.path.basename(f.filename).startswith('regspill')]
+        f = (own or tb)[-1] if tb else None
+        return f'{type(e).__name__} at {os.path.basename(f.filename)}:{f.lineno} ({f.name})' if f else type(e).__name__
+    try:
+        B = Binary(path, args)
+    except NoDebugInfo as e:
+        w('- debug info: NOT FOUND' + (' (' + '; '.join(l.strip() for l in str(e).splitlines()
+                                                          if '/' not in l)[:300] + ')' if str(e) else ''))
+        return '\n'.join(out)
+    except Exception as e:
+        w(f'- could not open the binary: {where(e)}')
+        return '\n'.join(out)
+    elf = B.elf
+    etype = elf['e_type']
+    kind = {'ET_EXEC': 'executable', 'ET_DYN': 'PIE or shared library', 'ET_REL': 'object file'}.get(etype, etype)
+    text = elf.get_section_by_name('.text')
+    w(f'- binary: ELF{elf.elfclass} {B.machine.replace("EM_", "")}, {kind}, .text {text["sh_size"] // 1024 if text else "?"} KB, '
+      f'build-id {"yes" if B.build_id else "no"}, .gnu_debuglink {"yes" if elf.get_section_by_name(".gnu_debuglink") else "no"}, '
+      f'.debug_info in binary {"yes" if elf.get_section_by_name(".debug_info") else "no"}')
+    w(f'- debug info: {"separate file" if B.debug_file else "in the binary"}; compressed sections: ' +
+      (', '.join(sorted({("zlib/zstd (SHF_COMPRESSED)" if sec["sh_flags"] & 0x800 else ".zdebug")
+                         for sec in B.dwarf_elf.iter_sections() if sec.name.startswith(('.debug', '.zdebug'))
+                         and (sec['sh_flags'] & 0x800 or sec.name.startswith('.zdebug'))})) or 'none'))
+    st = B.debug_stats(budget_s=float(getattr(args, 'doctor_budget', 30) or 30))
+    w(f'- DWARF units: {st["units"]}, versions {dict(st["versions"])}, unit types {dict(st["unit_types"])}' +
+      (f', {st["bad_units"]} unreadable' if st['bad_units'] else '') +
+      (f' (last error {st["last_error"]})' if st.get('last_error') else ''))
+    sp = B.dw.split
+    if sp.loaded or sp.missing:
+        w(f'- split DWARF: {sp.loaded} units loaded from {"a .dwp" if any(x.endswith(".dwp") for x in sp.sources) else ".dwo files"}, '
+          f'{len(sp.missing)} missing' + (f', {len(sp.errors)} unreadable' if sp.errors else ''))
+    prods = defaultdict(int)
+    for p, n in st['producers'].items():
+        prods[_safe_producer(p)] += n
+    for p, n in sorted(prods.items(), key=lambda t: -t[1])[:6]:
+        w(f'- producer ({n} unit{"s" if n != 1 else ""}): {p}')
+    pct = lambda a, b: f'{100.0 * a / b:.0f}%' if b else '-'
+    w(f'- coverage ({"partial: " if st.get("partial") else ""}{st["scanned_units"]} units scanned in {st["seconds"]} s): '
+      f'{st["functions_with_code"]} functions with code, {st["inlined_calls"]} inlined calls, {st["variables"]} '
+      f'variables/parameters in code, {pct(st["with_location"], st["variables"])} with a location, '
+      f'{pct(st["with_const"], st["variables"])} constants; location forms {dict(st["loc_forms"])}')
+    funcs = B.functions(args.all)
+    w(f'- functions regspill lists: {len(funcs)}' + ('' if args.all else ' (system-header functions hidden)') +
+      f', with --all: {len(B.functions(True))}')
+    big = sorted(funcs, key=lambda f: -sum(hi - lo for lo, hi in f[3]))[:int(getattr(args, 'doctor_sample', 6) or 6)]
+    sample = []
+    for i, f in enumerate(big, 1):
+        size = sum(hi - lo for lo, hi in f[3])
+        t0 = time.time()
+        try:
+            res = B.analyze(args, only={f[0]})
+            F = next((x for x in res if x['addr'] == f'{f[3][0][0]:x}'), res[0] if res else None)
+            if F is None:
+                w(f'  - f{i}: {size} bytes: not analysed')
+                continue
+            sample.append(F)
+            src = [v for v in F['vars'] if not v.get('tmp')]
+            loc = [v for v in src if v['segs']]
+            vec = [v for v in src if v.get('vec')]
+            kinds = defaultdict(int)
+            for x in F['findings']:
+                kinds[x['kind']] += 1
+            stk = sum(1 for v in src if v['st'] in ('SPILL', 'STACK'))
+            w(f'  - f{i}: {size} bytes, {len(F["loops"])} loop{"s" if len(F["loops"]) != 1 else ""}, ISA {"/".join(F.get("isa", [])) or "base"}, '
+              f'{len(src)} source vars ({len(loc)} located, {stk} on stack, {len(vec)} vectors), '
+              f'{sum(1 for v in F["vars"] if v.get("tmp"))} temporaries, {len(F["ev"])} stack events, '
+              f'findings {dict(sorted(kinds.items(), key=lambda t: -t[1])[:8])} [{time.time() - t0:.1f} s]')
+        except Exception as e:
+            w(f'  - f{i}: {size} bytes: analysis FAILED: {where(e)}')
+    warns = B.debug_info_warnings(sample if sample else None)
+    for x in warns:
+        if 'WARNING: split' in x:        # do not print .dwo names: they can name the project
+            x = x.split(' (e.g.')[0] + '. Pass --dwo-dir DIR or --dwp FILE.'
+        w(f'- {x}')
+    if not warns:
+        w('- no debug-info problems detected')
+    B.close()
+    return '\n'.join(out)
+
+
 def build_parser():
     ap = argparse.ArgumentParser(
         prog='regspill.py', formatter_class=argparse.RawDescriptionHelpFormatter, epilog=EPILOG,
@@ -5443,6 +6051,14 @@ def build_parser():
     g.add_argument('--source-dir', metavar='DIR', action='append',
                    help='extra directory to find source files in by name; repeatable')
     g = ap.add_argument_group('output (default: text on stdout)')
+    g.add_argument('--dwo-dir', action='append', metavar='DIR',
+                   help='split DWARF (-gsplit-dwarf): also look for .dwo files here (repeatable); by default the '
+                        'compile directory recorded in the binary and the binary\'s own directory are searched')
+    g.add_argument('--dwp', metavar='FILE',
+                   help='split DWARF package (.dwp); by default BINARY.dwp next to the binary or its .debug file')
+    g.add_argument('--doctor', action='store_true',
+                   help='print a diagnostic report about the binary and its debug info that is safe to share '
+                        '(no function/variable names, paths or source): use it when results look wrong')
     g.add_argument('--list', action='store_true',
                    help='just list functions (name, address, size, profile share), hottest first with a profile')
     g.add_argument('--html', metavar='OUT.html', help='interactive page')
@@ -5504,6 +6120,9 @@ def main():
         if not os.path.isfile(path):
             print(f'{path}: no such file', file=sys.stderr)
             return 2
+        if getattr(args, 'doctor', False):
+            print(doctor(path, args))
+            continue
         try:
             B = Binary(path, args)
         except NoDebugInfo as e:
@@ -5527,11 +6146,14 @@ def main():
             B.close()
             continue
         funcs = B.analyze(args)
+        for w in B.debug_info_warnings(funcs):
+            B.notes.insert(0, w)
+            print(f'{os.path.basename(path)}: {w}', file=sys.stderr)
         if args.html:
             for F in funcs:
                 F['md'] = function_md_for_copy(F, B, args)
         binaries.append((B, funcs))
-    if args.list:
+    if args.list or getattr(args, 'doctor', False):
         return 0
     try:
         if not any(funcs for _, funcs in binaries):

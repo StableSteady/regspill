@@ -113,6 +113,24 @@ polynomial exp, AoS vs SoA n-body, an FIR filter, `std::experimental::simd`, AES
 AES-CTR (VAES), CRC-style folding with PCLMULQDQ vs VPCLMULQDQ, MOVDIRI doorbells, MOVDIR64B
 descriptors and streaming stores (build line at the top of the file).
 
+## Debug info it can read
+
+- `-g` (DWARF 4 or 5) from GCC or Clang, in the binary or in a separate file found by build-id,
+  `.gnu_debuglink`, `--debug-file` or `--debug-dir`; zlib/zstd-compressed sections; type units; LTO;
+  shared libraries and PIEs.
+- Split DWARF (`-gsplit-dwarf`, DWARF 5 and GCC's older DWARF 4 GNU format): `.dwo` files are found
+  in the compile directory recorded in the binary or next to the binary/debug file, or pass
+  `--dwo-dir DIR`; a `.dwp` package is used when it sits next to the binary as `BINARY.dwp`, or pass
+  `--dwp FILE`. Results are the same as with plain `-g`.
+- `-g1` / `-gline-tables-only` have no variable information: only compiler temporaries can be
+  shown, and regspill says so in a WARNING. Rebuild with `-g`: it does not change the generated
+  code, and the debug info can stay out of the shipped binary (`objcopy --only-keep-debug`, or
+  split DWARF).
+
+If results look incomplete, run `./regspill.py BINARY --doctor`. It reports the debug-info format,
+split-DWARF state, `-g` level, how many variables have locations, and a sample analysis of the
+largest functions, without any function/variable names, paths or source, so it can be shared.
+
 ## Tests
 
 ```
@@ -126,7 +144,6 @@ view with the 48 most relevant variable lanes and 4000 rows per page (buttons sh
 Markdown lists the 40 most relevant variables, 25 loops and 40 functions (`-v` for everything).
 Only x86-64 is tested; AArch64/ARM/RISC-V paths exist but are unverified (SIMD analysis is x86
 only). Rules naming unknown checks fail rather than pass silently. Arrays walked by an
-advancing pointer are not attributed to the array. Split DWARF
-(`.dwo`/`.dwp`) is not supported. Locations are the compiler's own account in the debug info;
+advancing pointer are not attributed to the array. Locations are the compiler's own account in the debug info;
 Clang sometimes ends a location where it briefly spills. llvm-mca assumes L1 hits and perfect
 branch prediction.
