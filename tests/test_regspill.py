@@ -169,6 +169,10 @@ def test_html(builds, tmp_path):
     run(builds['wl'], '--no-mca', '--html', out)
     html = open(out, encoding='utf-8').read()
     assert 'const DATA = ' in html and 'Copy for LLM' in html
+    for ui in ('id="vq"', 'id="fq"', 'function panelVars', 'data-pin', 'data-hide'):
+        assert ui in html
+    run(builds['wl'], '--no-mca', '--var', 'n', '--html', out)
+    assert '"pins":["n"]' in open(out, encoding='utf-8').read()
 
 
 def _rpc(proc, mid, method, params=None):

@@ -5379,6 +5379,13 @@ mark{background:var(--hl);color:inherit;border-radius:2px;padding:0 1px}
 .vh .bd{display:flex;height:4px;border-radius:2px;overflow:hidden;margin-top:4px;background:var(--chip)}
 .vh .bd span{display:block;height:100%}
 .vh.tmp .nm{font-style:italic}
+.vh .nm .pin,.vh .nm .x{float:right;font-weight:400;color:var(--mut);padding:0 2px;cursor:pointer}
+.vh .nm .pin.on{color:var(--loop)}.vh .nm .pin:hover,.vh .nm .x:hover{color:var(--fg)}
+.vh.pinned{box-shadow:inset 0 2px 0 var(--loop)}
+input.q{font:inherit;font-size:12px;padding:4px 8px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg);width:15em}
+input.q:focus{outline:2px solid var(--loop);outline-offset:-1px}
+.pv{cursor:pointer;color:var(--mut);user-select:none}.pv.on{color:var(--loop)}
+.bignote button{margin-left:4px}
 .st{font-size:9.5px;font-weight:700;letter-spacing:.04em;padding:0 4px;border-radius:3px;margin-right:4px}
 .st.REG{color:var(--reg-t)}.st.SPILL{color:var(--spill-fg);background:var(--spill-bg)}.st.STACK{color:var(--stack-t)}
 .st.VALUE{color:var(--value-t)}.st.MEM{color:var(--mem-t)}.st.GONE{color:var(--mut)}
@@ -5410,9 +5417,11 @@ mark{background:var(--hl);color:inherit;border-radius:2px;padding:0 1px}
 <div id="top">
 <header id="hdr">
   <h1>regspill</h1>
+  <input id="fq" class="q" type="search" placeholder="find function" aria-label="find function" title="Show only functions whose name contains this">
   <select id="fn" aria-label="function"></select>
   <span class="meta" id="meta"></span>
   <span class="nav">stores / reloads <button id="prev" title="previous store or reload (k)">↑</button><button id="next" title="next store or reload (j)">↓</button></span>
+  <input id="vq" class="q" type="search" placeholder="variables: name @inlined :line" aria-label="filter variables" title="Show only variables matching any of these words (press / to focus).&#10;name: part of the variable name&#10;@foo: inlined from a function containing foo&#10;:42: declared on line 42&#10;Pinned variables (★) are always shown.">
   <label class="ck"><input type="checkbox" id="src" checked> source lines</label>
   <label class="ck"><input type="checkbox" id="tmps" checked> compiler temporaries</label>
   <label class="ck"><input type="checkbox" id="gone"> optimized-out variables</label>
@@ -5440,11 +5449,48 @@ let cur = 0, sel = -1, showSrc = true, showGone = false, showTmp = true, tab = '
 // big functions (thousands of rows, hundreds of inlined variables): cap lanes and render rows in pages
 const LANE_CAP = 48, ROW_PAGE = 4000;
 let allLanes = false, rowPage = 0;
+// choosing lanes: a filter (header box), pins by variable name (kept across functions and visits), lanes hidden in this function
+let vq = '', pins = [], hidden = new Set(), onlyPins = false;
+try { pins = JSON.parse(localStorage.getItem('regspill.pins') || '[]'); } catch (e) {}
+if (DATA.pins && DATA.pins.length) pins = [...new Set(DATA.pins.concat(pins))];
+const savePins = () => { try { localStorage.setItem('regspill.pins', JSON.stringify(pins)); } catch (e) {} };
+const isPinned = v => pins.includes(v.n);
+function togglePin(name){
+  pins = pins.includes(name) ? pins.filter(x => x !== name) : pins.concat([name]);
+  if (!pins.length) onlyPins = false;
+  savePins();
+}
+function vmatch(v, q){
+  const terms = (q || '').toLowerCase().split(/[\s,]+/).filter(Boolean);
+  if (!terms.length) return true;
+  return terms.some(t => t[0] === ':' ? String(v.line) === t.slice(1)
+                     : t[0] === '@' ? (v.inl || '').toLowerCase().includes(t.slice(1))
+                     : v.n.toLowerCase().includes(t));
+}
+function laneVars(f){
+  const all = f.vars.map((v, i) => Object.assign(v, {i}));
+  const must = v => v.i === sel || isPinned(v);
+  let vars;
+  if (onlyPins) vars = all.filter(must);
+  else if (vq) vars = all.filter(v => must(v) || vmatch(v, vq));      // a search also finds optimized-out and temporaries
+  else vars = all.filter(v => must(v) || ((showGone || v.segs.length) && (showTmp || !v.tmp)));
+  vars = vars.filter(v => must(v) || !hidden.has(v.i));
+  const pr = v => isPinned(v) ? pins.indexOf(v.n) : pins.length;
+  return vars.sort((a, b) => pr(a) - pr(b) || a.i - b.i);
+}
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const reEsc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const hasHeat = DATA.funcs.some(f => f.heat);
 
+function funcLabel(i){
+  const f = DATA.funcs[i];
+  const sp = f.vars.filter(v => !v.tmp && (v.st==='SPILL'||v.st==='STACK')).length;
+  const rl = reloads(f), sr = serious(f);
+  const tags = [f.heat ? f.heat.share.toFixed(1) + '% hot' : '', sp ? `${sp} on stack` : '', rl ? `${rl} reload${rl>1?'s':''}` : '',
+                sr ? `${sr} issue${sr>1?'s':''}` : ''].filter(Boolean).join(', ');
+  return (f.bin && DATA.multi ? `[${f.bin}]  ` : '') + f.name + (tags ? `  (${tags})` : '');
+}
 function reloads(f){ return f.vars.reduce((n, v) => n + (v.cp||[]).filter(c => c.how === 'load').length, 0); }
 function serious(f){ return f.findings.filter(x => x.sev === 'high' || x.sev === 'medium').length; }
 
@@ -5452,23 +5498,19 @@ function init(){
   const fs = $('fn');
   const order = DATA.funcs.map((f, i) => i);
   if (hasHeat) order.sort((a, b) => ((DATA.funcs[b].heat||{}).total||0) - ((DATA.funcs[a].heat||{}).total||0));
-  for (const i of order){
-    const f = DATA.funcs[i];
-    const sp = f.vars.filter(v => !v.tmp && (v.st==='SPILL'||v.st==='STACK')).length;
-    const rl = reloads(f), sr = serious(f);
-    const tags = [f.heat ? f.heat.share.toFixed(1) + '% hot' : '', sp ? `${sp} on stack` : '', rl ? `${rl} reload${rl>1?'s':''}` : '',
-                  sr ? `${sr} issue${sr>1?'s':''}` : ''].filter(Boolean).join(', ');
-    const o = document.createElement('option'); o.value = i;
-    o.textContent = (f.bin && DATA.multi ? `[${f.bin}]  ` : '') + f.name + (tags ? `  (${tags})` : '');
-    fs.appendChild(o);
-  }
+  FORDER = order;
   let best = order[0] || 0;
   if (!hasHeat){
     let bn = -1;
     DATA.funcs.forEach((f, i) => { const n = reloads(f) * 3 + serious(f); if (n > bn){ bn = n; best = i; } });
   }
-  cur = best; fs.value = cur;
-  fs.onchange = () => { cur = +fs.value; sel = -1; rowPage = 0; render(true); };
+  cur = best; fillFuncs('');
+  fs.onchange = () => { if (fs.value !== '') goFunc(+fs.value); };
+  $('fq').oninput = e => fillFuncs(e.target.value);
+  $('fq').onkeydown = e => { if (e.key === 'Enter'){ const o = [...fs.options].find(o => o.value !== ''); if (o) goFunc(+o.value); } };
+  let vt = 0;
+  $('vq').oninput = e => { clearTimeout(vt); vt = setTimeout(() => { vq = e.target.value.trim(); render(); }, 120); };
+  $('vq').onkeydown = e => { if (e.key === 'Escape'){ e.target.value = ''; vq = ''; render(); } };
   $('src').onchange = e => { showSrc = e.target.checked; render(); };
   $('gone').onchange = e => { showGone = e.target.checked; render(); };
   $('tmps').onchange = e => { showTmp = e.target.checked; render(); };
@@ -5477,6 +5519,7 @@ function init(){
   document.addEventListener('keydown', e => {
     if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
     if (e.key === 'j') jump(1); else if (e.key === 'k') jump(-1);
+    else if (e.key === '/'){ e.preventDefault(); $('vq').focus(); }
     else if (e.key === 'Escape'){ $('modal').style.display = 'none'; }
   });
   const v = $('view');
@@ -5484,20 +5527,38 @@ function init(){
     const a = e.target.closest('[data-act]');
     if (a){
       const act = a.dataset.act;
-      if (act === 'lanes') allLanes = !allLanes;
+      if (act === 'gofn'){ goFunc(+a.dataset.fi); return; }
+      if (act === 'clearq'){ vq = ''; $('vq').value = ''; }
+      else if (act === 'onlypins') onlyPins = !onlyPins;
+      else if (act === 'unpinall'){ pins = []; onlyPins = false; savePins(); }
+      else if (act === 'unhide') hidden.clear();
+      else if (act === 'lanes') allLanes = !allLanes;
       else if (act === 'next') rowPage++;
       else if (act === 'prev') rowPage = Math.max(0, rowPage - 1);
       render(act !== 'lanes');
       return;
     }
+    const pn = e.target.closest('[data-pin]');
+    if (pn){ togglePin(pn.dataset.pin); render(); return; }
+    const hd = e.target.closest('[data-hide]');
+    if (hd){ const vi = +hd.dataset.hide; hidden.add(vi); if (sel === vi) sel = -1; render(); return; }
     const t = e.target.closest('[data-v]'); if (!t) return;
     const vi = +t.dataset.v; sel = (sel === vi) ? -1 : vi; render();
   });
   v.addEventListener('mousemove', tip); v.addEventListener('mouseleave', () => $('tip').style.display='none');
   $('panel').addEventListener('click', e => {
+    const pn = e.target.closest('[data-pin]');
+    if (pn){ togglePin(pn.dataset.pin); render(); return; }
+    const pv = e.target.closest('[data-pv]');
+    if (pv){
+      const vi = +pv.dataset.pv, v = DATA.funcs[cur].vars[vi];
+      sel = vi; hidden.delete(vi); render();
+      if (v.segs.length) goRow(v.segs[0].r0);
+      return;
+    }
     const t = e.target.closest('[data-go]'); if (!t) return;
     const [fi, row, vname] = t.dataset.go.split('|');
-    if (+fi !== cur){ cur = +fi; $('fn').value = cur; sel = -1; rowPage = 0; render(true); }
+    if (+fi !== cur) goFunc(+fi);
     if (vname){ const vi = DATA.funcs[cur].vars.findIndex(x => x.n === vname); if (vi >= 0) sel = vi; render(); }
     goRow(+row);
   });
@@ -5505,6 +5566,21 @@ function init(){
   render(true);
 }
 
+let FORDER = [];
+function shortName(n){ const s = n.replace(/\(.*$/, ''); return s.length > 48 ? '…' + s.slice(-47) : s; }
+function goFunc(fi){
+  cur = fi; sel = -1; rowPage = 0; hidden.clear();
+  const fs = $('fn'); if (![...fs.options].some(o => o.value === String(fi))) { $('fq').value = ''; fillFuncs(''); }
+  fs.value = cur; render(true);
+}
+function fillFuncs(q){
+  const fs = $('fn'), ql = q.trim().toLowerCase(), opts = [];
+  const hits = FORDER.filter(i => !ql || DATA.funcs[i].name.toLowerCase().includes(ql));
+  if (ql && !hits.includes(cur)) opts.push(`<option value="">${hits.length ? hits.length + ' matching function' + (hits.length > 1 ? 's' : '') + ' (pick one, or press Enter for the first)' : 'no function matches'}</option>`);
+  for (const i of hits) opts.push(`<option value="${i}">${esc(funcLabel(i))}</option>`);
+  fs.innerHTML = opts.join('');
+  fs.value = hits.includes(cur) ? String(cur) : '';
+}
 function disp(v, r){
   const si = v.at[r];
   if (si < 0) return null;
@@ -5563,16 +5639,17 @@ function render(reset){
   const fr = f.frame || {};
   $('meta').textContent = `${f.bin && DATA.multi ? f.bin+' · ' : ''}${f.file}${f.line?':'+f.line:''} · 0x${f.addr} · ${f.size} bytes` +
     (fr.bytes != null ? ` · frame ${fr.bytes} B` : '') + (f.heat ? ` · ${f.heat.share.toFixed(1)}% of ${f.heat.unit}` : '');
-  let vars = f.vars.map((v,i) => Object.assign(v, {i})).filter(v => (showGone || v.segs.length) && (showTmp || !v.tmp));
+  let vars = laneVars(f);
   const nAll = vars.length;
   if (!allLanes && vars.length > LANE_CAP){
     // keep the most relevant lanes: the selected one, spilled/reloaded ones, params, then by coverage
     const evn = {}; for (const e of f.ev) evn[e.v] = (evn[e.v] || 0) + 1;
-    const score = v => (v.i === sel ? 1e9 : 0) + (evn[v.i] || 0) * 100 + ((v.st === 'SPILL' || v.st === 'STACK') ? 500 : 0) +
+    const score = v => (v.i === sel || isPinned(v) ? 1e9 : 0) + (evn[v.i] || 0) * 100 + ((v.st === 'SPILL' || v.st === 'STACK') ? 500 : 0) +
       (v.p ? 200 : 0) + v.segs.reduce((a, s) => a + s.r1 - s.r0 + 1, 0) / 50;
     const keepSet = new Set(vars.slice().sort((a, b) => score(b) - score(a)).slice(0, LANE_CAP).map(v => v.i));
     vars = vars.filter(v => keepSet.has(v.i));
   }
+  const nMatch = vq ? f.vars.filter(v => vmatch(v, vq)).length : 0;
   const R = f.rows.length;
   for (const v of vars){
     v.at = new Int32Array(R).fill(-1);
@@ -5607,12 +5684,20 @@ function render(reset){
     const bd = Object.entries(v.bd).map(([k,p]) => `<span style="width:${p}%;background:${KC[k]||'var(--chip)'}"></span>`).join('');
     const sub = v.tmp ? 'compiler temp' : (v.inl ? '@'+v.inl : (v.p ? 'param' : 'local')) + (v.line ? ' :'+v.line : '');
     const rl = (v.cp||[]).some(c=>c.how==='load') ? '<span class="st RL" title="reloaded from the stack into a register">↑</span>' : '';
-    out.push(`<div class="vh${v.i===sel?' sel':''}${v.tmp?' tmp':''}" data-v="${v.i}" title="${esc(v.n)}${v.inl?' (inlined from '+esc(v.inl)+')':''}${v.tmp?' - a value the compiler spilled to the stack; it has no source variable':''}&#10;${esc(Object.entries(v.bd).map(([k,p])=>KN[k]+' '+p+'%').join(', '))}${v.sz?'&#10;'+v.sz+' bytes':''}${v.vec?'&#10;vector '+esc(v.vec):''}">
-      <div class="nm">${esc(v.n)}</div><div class="sub"><span class="st ${v.st}">${v.st}</span>${rl}${esc(sub)}</div><div class="bd">${bd}</div></div>`);
+    out.push(`<div class="vh${v.i===sel?' sel':''}${v.tmp?' tmp':''}${isPinned(v)?' pinned':''}" data-v="${v.i}" title="${esc(v.n)}${v.inl?' (inlined from '+esc(v.inl)+')':''}${v.tmp?' - a value the compiler spilled to the stack; it has no source variable':''}&#10;${esc(Object.entries(v.bd).map(([k,p])=>KN[k]+' '+p+'%').join(', '))}${v.sz?'&#10;'+v.sz+' bytes':''}${v.vec?'&#10;vector '+esc(v.vec):''}">
+      <div class="nm"><span class="x" data-hide="${v.i}" title="hide this lane">×</span><span class="pin${isPinned(v)?' on':''}" data-pin="${esc(v.n)}" title="${isPinned(v)?'unpin':'pin: always show variables named '+esc(v.n)+', first, in every function'}">${isPinned(v)?'★':'☆'}</span>${esc(v.n)}</div><div class="sub"><span class="st ${v.st}">${v.st}</span>${rl}${esc(sub)}</div><div class="bd">${bd}</div></div>`);
   }
   out.push('</div>');
-  if (!vars.length) out.push('<div class="empty">No variables with a location in this function.</div>');
   const notes = [];
+  if (vq && !nMatch){
+    const elsewhere = DATA.funcs.map((g, gi) => [gi, g.vars.filter(v => vmatch(v, vq)).length]).filter(([gi, n]) => n && gi !== cur);
+    notes.push(`no variable here matches “${esc(vq)}”` + (elsewhere.length ? ' · found in ' + elsewhere.slice(0, 8).map(([gi, n]) =>
+      `<button data-act="gofn" data-fi="${gi}" title="${esc(DATA.funcs[gi].name)}">${esc(shortName(DATA.funcs[gi].name))} (${n})</button>`).join(' ') +
+      (elsewhere.length > 8 ? ` and ${elsewhere.length - 8} more` : '') : ' in any function') + ' <button data-act="clearq">clear filter</button>');
+  } else if (vq) notes.push(`${nMatch} of ${f.vars.length} variables match “${esc(vq)}” <button data-act="clearq">clear filter</button>`);
+  else if (!vars.length) notes.push('No variables with a location in this function. Tick “optimized-out variables” or search above to see the rest.');
+  if (pins.length) notes.push(`pinned: ${pins.map(esc).join(', ')} <button data-act="onlypins">${onlyPins ? 'show others too' : 'only pinned'}</button> <button data-act="unpinall">unpin all</button>`);
+  if (hidden.size) notes.push(`${hidden.size} lane${hidden.size>1?'s':''} hidden <button data-act="unhide">show again</button>`);
   if (nAll > vars.length) notes.push(`showing ${vars.length} of ${nAll} variables (spilled/reloaded and parameters first) <button data-act="lanes">show all</button>`);
   else if (allLanes && nAll > LANE_CAP) notes.push(`showing all ${nAll} variables <button data-act="lanes">show the ${LANE_CAP} most relevant</button>`);
   if (pages > 1) notes.push(`rows ${j0 + 1}-${j1} of ${vis.length} ` +
@@ -5687,7 +5772,7 @@ function render(reset){
 function renderTabs(){
   const f = DATA.funcs[cur];
   const fn = f.findings.filter(x => x.sev !== 'info').length;
-  const tabs = [['findings', 'Findings', fn], ['loops', 'Loops', f.loops.length], ['frame', 'Frame', null],
+  const tabs = [['findings', 'Findings', fn], ['vars', 'Variables', f.vars.length], ['loops', 'Loops', f.loops.length], ['frame', 'Frame', null],
                 ['types', 'Types', (f.types||[]).length]];
   if (DATA.diff) tabs.push(['diff', 'Diff', DATA.diff.functions.filter(e => e.status !== 'same').length]);
   tabs.push(['build', 'Build', null]);
@@ -5703,6 +5788,7 @@ function renderTabs(){
   const P = $('panel');
   P.onchange = e => { if (e.target.id === 'finfo'){ showInfo = e.target.checked; renderTabs(); } };
   if (tab === 'findings') P.innerHTML = panelFindings(f);
+  else if (tab === 'vars') P.innerHTML = panelVars(f);
   else if (tab === 'loops') P.innerHTML = panelLoops(f);
   else if (tab === 'frame') P.innerHTML = panelFrame(f);
   else if (tab === 'types') P.innerHTML = panelTypes(f);
@@ -5729,6 +5815,24 @@ function panelLoops(f){
       const note = [L.simd ? L.simd.summary : '', m.note, m.error ? 'llvm-mca: ' + m.error : '', (m.dropped||[]).length ? `skipped ${m.dropped.length} instruction(s) llvm-mca could not parse` : '', L.calls.length ? 'calls ' + L.calls.slice(0,3).join(', ') : ''].filter(Boolean).map(esc).join('<br>');
       return `<tr class="click" data-go="${cur}|${L.hdr_row}|"><td class="kd">L${L.id}${L.inner?'':' (outer)'}</td><td><span class="kd">${esc(L.line||'0x'+L.header)}</span> <span class="muted">${esc((L.src||'').slice(0,70))}</span></td><td class="n">${L.depth}</td><td class="n">${L.insns}</td><td class="n">${L.bytes}</td><td class="n">${L.align}</td>${f.heat?`<td class="n">${L.heat||0}</td>`:''}<td class="n">${m.cycles_per_iter!=null?m.cycles_per_iter:''}</td><td class="n">${m.ipc!=null?m.ipc:''}</td><td>${note}${bn}</td></tr>`; }).join('') +
     `</tbody></table><p class="muted">Cycle estimates: llvm-mca${f.loops.find(L=>L.mca&&L.mca.cpu)?' on '+esc(f.loops.find(L=>L.mca&&L.mca.cpu).mca.cpu):''}, steady state with L1 hits and perfect branch prediction; time inside called functions is not included.</p>`;
+}
+function panelVars(f){
+  const evn = {}; for (const e of f.ev) evn[e.v] = (evn[e.v] || [0, 0]), evn[e.v][e.k === 'store' ? 0 : 1]++;
+  const shown = new Set(laneVars(f).map(v => v.i));
+  const rank = {SPILL: 0, STACK: 1, MEM: 2, REG: 3, VALUE: 4, GONE: 5};
+  const list = f.vars.map((v, i) => Object.assign(v, {i})).filter(v => !vq || vmatch(v, vq))
+    .sort((a, b) => (isPinned(b) - isPinned(a)) || (a.tmp - b.tmp) || ((rank[a.st] ?? 9) - (rank[b.st] ?? 9)) || a.n.localeCompare(b.n));
+  if (!list.length) return `<p class="muted">No variable in this function matches “${esc(vq)}”.</p>`;
+  const rows = list.map(v => {
+    const where = v.tmp ? 'compiler temporary' : (v.inl ? 'inlined from ' + v.inl : (v.p ? 'parameter' : 'local')) + (v.line ? ', line ' + v.line : '');
+    const bd = Object.entries(v.bd).map(([k, p]) => KN[k] + ' ' + p + '%').join(', ') || 'no location (optimized out)';
+    const [st, ld] = evn[v.i] || [0, 0];
+    return `<tr class="click" data-pv="${v.i}"><td><span class="pv${isPinned(v)?' on':''}" data-pin="${esc(v.n)}" title="pin: always show it, first, in every function">${isPinned(v)?'★':'☆'}</span></td>` +
+      `<td><b class="mono">${esc(v.n)}</b>${shown.has(v.i) ? '' : ' <span class="muted">(not shown)</span>'}</td><td><span class="st ${v.st}">${v.st}</span></td>` +
+      `<td>${esc(where)}</td><td class="muted">${esc(bd)}${v.vec ? ' · vector ' + esc(v.vec) : ''}</td><td class="n">${st || ''}</td><td class="n">${ld || ''}</td></tr>`;
+  }).join('');
+  return `<p class="muted">Click a variable to show and highlight it; ☆ pins it (pinned names are shown first, in every function, and kept for next time). Filter with the box at the top.</p>` +
+    `<table class="t"><tr><th></th><th>variable</th><th>status</th><th>where</th><th>location</th><th class="n">stores</th><th class="n">reloads</th></tr>${rows}</table>`;
 }
 function panelFrame(f){
   const fr = f.frame || {};
@@ -5846,7 +5950,7 @@ def html_function(F):
             'md': F.get('md', '')}
 
 
-def write_html(binaries, out_path, title, diff=None):
+def write_html(binaries, out_path, title, diff=None, pins=None):
     funcs, types, bins = [], {}, []
     offsets = []
     for B, fl in binaries:
@@ -5863,7 +5967,8 @@ def write_html(binaries, out_path, title, diff=None):
         for e in diff['functions']:
             e['ga'] = offsets[0] + e['a_index'] if e.get('a_index') is not None else None
             e['gb'] = offsets[1] + e['b_index'] if e.get('b_index') is not None and len(offsets) > 1 else None
-    data = json.dumps({'funcs': funcs, 'types': types, 'bins': bins, 'diff': diff, 'multi': len(binaries) > 1},
+    data = json.dumps({'funcs': funcs, 'types': types, 'bins': bins, 'diff': diff, 'multi': len(binaries) > 1,
+                       'pins': list(pins or [])},
                       separators=(',', ':')).replace('</', '<\\/')
     html = HTML_TEMPLATE.replace('__TITLE__', title.replace('<', '&lt;')).replace('__DATA__', data)
     with open(out_path, 'w', encoding='utf-8') as fh:
@@ -6224,7 +6329,7 @@ def main():
         wrote = False
         if args.html:
             names = ', '.join(os.path.basename(b) for b in args.binary)
-            write_html(binaries, args.html, f'regspill · {names}', diff)
+            write_html(binaries, args.html, f'regspill · {names}', diff, pins=args.var)
             print(f'wrote {args.html}', file=sys.stderr)
             wrote = True
             if args.open:

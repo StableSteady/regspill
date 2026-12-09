@@ -64,6 +64,12 @@ g++ -O3 -g app.cpp -o app                              # or keep debug info in a
 claude mcp add regspill -- python3 $PWD/regspill_mcp.py   # let an agent query it (docs/LLM.md)
 ```
 
+In the page, pick lanes with the **variables** box (`acc mask` = any of those words, `@foo` = inlined
+from `foo`, `:42` = declared on line 42; `/` focuses it). A search also finds optimized-out variables
+and temporaries, and says which other functions have a match. ☆ on a lane or in the **Variables** tab
+pins a name: shown first in every function, kept for next visit (`--var NAME` pins it from the
+command line too). × hides a lane. The **find function** box narrows the function list.
+
 Binaries built elsewhere: `--substitute-path /build/src=/home/me/src` or `--source-dir DIR` so
 source lines and `// regspill:` rules are found.
 
@@ -155,7 +161,8 @@ python3 -m pytest -q tests/      # compiles examples/ with g++, checks results a
 ## Limits
 
 Very large functions (thousands of rows, hundreds of inlined variables) are shown in the HTML
-view with the 48 most relevant variable lanes and 4000 rows per page (buttons show all / page on);
+view with the 48 most relevant variable lanes (pinned and searched-for ones always included) and 4000
+rows per page (buttons show all / page on);
 Markdown lists the 40 most relevant variables, 25 loops and 40 functions (`-v` for everything).
 Only x86-64 is tested; AArch64/ARM/RISC-V paths exist but are unverified (SIMD analysis is x86
 only). Rules naming unknown checks fail rather than pass silently. Arrays walked by an
